@@ -59,73 +59,15 @@ from transformers import AutoModel
 import soundfile as sf
 import warnings
 
+from app_config import CONFIG_FILE, load_config, save_config
+from exports import (format_srt_time, format_vtt_time, parse_transcript_timestamps,
+                     export_srt, export_vtt, export_json, export_docx)
+from ollama_utils import detect_ollama_models
+
 # -*- coding: utf-8 -*-
 TITLE = "GigaAM + Ollama GUI"
 STAGES = ["GigaAM 0%", "Диаризация 25%", "GigaAM 50%", "Суммаризация 75%", "Готово 100%"]
 STAGES_RU = ["GigaAM загрузка...", "Диаризация спикеров...", "GigaAM транскрипция...", "Ollama суммаризация...", "Готово!"]
-
-# Файл для сохранения настроек
-CONFIG_FILE = "gigaam_config.json"
-
-def load_config():
-    """Загружает сохраненные настройки из файла"""
-    config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CONFIG_FILE)
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-                result = {
-                    # Токен больше не читаем из файла проекта: он может попасть
-                    # в резервную копию или репозиторий. Задайте его один раз в
-                    # окружении Windows: setx HF_TOKEN "hf_...".
-                    'hf_token': os.environ.get('HF_TOKEN', ''),
-                    'ollama_model': config.get('ollama_model', 'mistral:7b'),
-                    'gigaam_model': config.get('gigaam_model', 'rnnt'),
-                    'files': [path for path in config.get('files', []) if isinstance(path, str) and os.path.isfile(path)],
-                    'diarize': bool(config.get('diarize', False)),
-                    'summarize': bool(config.get('summarize', True)),
-                    'export_srt': bool(config.get('export_srt', True)),
-                    'export_vtt': bool(config.get('export_vtt', False)),
-                    'export_json': bool(config.get('export_json', False)),
-                    'export_docx': bool(config.get('export_docx', False)),
-                }
-                print(f"✅ Настройки загружены: модель={result['ollama_model']}, токен={'задан в окружении' if result['hf_token'] else 'пусто'}")
-                return result
-        except Exception as e:
-            print(f"⚠️ Ошибка загрузки конфигурации: {e}")
-            import traceback
-            traceback.print_exc()
-    else:
-        print(f"ℹ️ Файл конфигурации не найден: {config_path}")
-    return {'hf_token': os.environ.get('HF_TOKEN', ''), 'ollama_model': 'mistral:7b'}
-
-def save_config(hf_token: str, ollama_model: str, files=None, diarize=False,
-                export_srt=True, export_vtt=False, export_json=False, export_docx=False,
-                gigaam_model='rnnt', summarize=True):
-    """Сохраняет настройки в файл"""
-    try:
-        config = {
-            'ollama_model': ollama_model if ollama_model else 'mistral:7b',
-            'gigaam_model': gigaam_model or 'rnnt',
-            'files': list(files or [])[-50:],
-            'diarize': bool(diarize),
-            'summarize': bool(summarize),
-            'export_srt': bool(export_srt),
-            'export_vtt': bool(export_vtt),
-            'export_json': bool(export_json),
-            'export_docx': bool(export_docx),
-        }
-        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), CONFIG_FILE)
-        with open(config_path, 'w', encoding='utf-8') as f:
-            json.dump(config, f, ensure_ascii=False, indent=2)
-        print(f"💾 Настройки сохранены: модель={config['ollama_model']}")
-    except Exception as e:
-        print(f"⚠️ Ошибка сохранения конфигурации: {e}")
-        import traceback
-        traceback.print_exc()
-
-# Файл для сохранения настроек
-CONFIG_FILE = "gigaam_config.json"
 
 ALIGNMODEL = "facebook/wav2vec2-large-xlsr-53"
 PROMPTTEMPLATE = """Суммаризуй транскрипт встречи. Выдели ключевые моменты, решения, задачи. 
@@ -136,148 +78,6 @@ PROMPTTEMPLATE = """Суммаризуй транскрипт встречи. В
 Краткая сводка:"""
 
 CREATENOWINDOW = 0x08000000 if os.name == 'nt' else 0
-
-def format_srt_time(seconds: float) -> str:
-    """Форматирование времени для SRT (часы:минуты:секунды,миллисекунды)"""
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = int(seconds % 60)
-    millis = int((seconds - int(seconds)) * 1000)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
-
-def format_vtt_time(seconds: float) -> str:
-    """Форматирование времени для WebVTT (часы:минуты:секунды.миллисекунды)"""
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = int(seconds % 60)
-    millis = int((seconds - int(seconds)) * 1000)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
-
-def parse_transcript_timestamps(text: str) -> List[Tuple[float, float, str]]:
-    """Парсит транскрипт с таймкодами [start-end] / [start-ends] / SPEAKER_XX [...]."""
-    import re
-    segments = []
-    # Форматы, которые генерирует приложение:
-    #   run_gigaam_simple:      "[12.3-45.6s] текст"
-    #   run_gigaam_with_diar:   "SPEAKER_01 [12.3-45.6s] текст"
-    # Суффикс 's' и префикс SPEAKER_XX — опциональны.
-    pattern = r'(?:(SPEAKER_\S+)\s+)?\[(\d+\.?\d*)-(\d+\.?\d*)s?\]\s*(.*)'
-    for match in re.finditer(pattern, text):
-        speaker, start, end, content = match.group(1), match.group(2), match.group(3), match.group(4).strip()
-        if speaker:
-            content = f"{speaker} {content}".strip()
-        segments.append((float(start), float(end), content))
-    return segments
-
-def export_srt(transcript: str, output_path: str) -> bool:
-    """Экспорт транскрипта в формат SRT"""
-    try:
-        segments = parse_transcript_timestamps(transcript)
-        if not segments:
-            # Если нет таймкодов, создаём из строк
-            lines = [l.strip() for l in transcript.splitlines() if l.strip()]
-            segments = [(i*3, i*3+3, line) for i, line in enumerate(lines)]
-        
-        with open(output_path, 'w', encoding='utf-8') as f:
-            for i, (start, end, text) in enumerate(segments, 1):
-                f.write(f"{i}\n")
-                f.write(f"{format_srt_time(start)} --> {format_srt_time(end)}\n")
-                f.write(f"{text}\n\n")
-        return True
-    except Exception as e:
-        print(f"Ошибка экспорта SRT: {e}")
-        return False
-
-def export_vtt(transcript: str, output_path: str) -> bool:
-    """Экспорт транскрипта в формат WebVTT"""
-    try:
-        segments = parse_transcript_timestamps(transcript)
-        if not segments:
-            lines = [l.strip() for l in transcript.splitlines() if l.strip()]
-            segments = [(i*3, i*3+3, line) for i, line in enumerate(lines)]
-        
-        with open(output_path, 'w', encoding='utf-8') as f:
-            f.write("WEBVTT\n\n")
-            for start, end, text in segments:
-                f.write(f"{format_vtt_time(start)} --> {format_vtt_time(end)}\n")
-                f.write(f"{text}\n\n")
-        return True
-    except Exception as e:
-        print(f"Ошибка экспорта VTT: {e}")
-        return False
-
-def export_json(transcript: str, output_path: str) -> bool:
-    """Экспорт транскрипта в формат JSON"""
-    try:
-        import re
-        segments = parse_transcript_timestamps(transcript)
-        if not segments:
-            lines = [l.strip() for l in transcript.splitlines() if l.strip()]
-            segments = [(i*3, i*3+3, line) for i, line in enumerate(lines)]
-        
-        data = {
-            "transcript": [
-                {"start": start, "end": end, "text": text}
-                for start, end, text in segments
-            ],
-            "metadata": {
-                "total_segments": len(segments),
-                "duration": segments[-1][1] if segments else 0
-            }
-        }
-        
-        with open(output_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception as e:
-        print(f"Ошибка экспорта JSON: {e}")
-        return False
-
-def export_docx(transcript: str, output_path: str, summary: str = "") -> bool:
-    """Экспорт транскрипта в формат DOCX"""
-    try:
-        from docx import Document
-        from docx.shared import Inches, Pt
-        from docx.enum.text import WD_ALIGN_PARAGRAPH
-    except ImportError:
-        print("python-docx не установлен. Установите: pip install python-docx")
-        return False
-    
-    try:
-        doc = Document()
-        
-        # Заголовок
-        title = doc.add_heading('Транскрипт аудио', 0)
-        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        
-        # Транскрипт
-        doc.add_heading('Текст транскрипта', level=1)
-        
-        segments = parse_transcript_timestamps(transcript)
-        if not segments:
-            # Простой текст без таймкодов
-            for line in transcript.splitlines():
-                if line.strip():
-                    doc.add_paragraph(line)
-        else:
-            # С таймкодами
-            for start, end, text in segments:
-                time_str = f"[{format_srt_time(start)} --> {format_srt_time(end)}]"
-                p = doc.add_paragraph()
-                p.add_run(time_str).bold = True
-                p.add_run(f" {text}")
-        
-        # Суммаризация, если есть
-        if summary:
-            doc.add_page_break()
-            doc.add_heading('Краткая сводка', level=1)
-            doc.add_paragraph(summary)
-        
-        doc.save(output_path)
-        return True
-    except Exception as e:
-        print(f"Ошибка экспорта DOCX: {e}")
-        return False
 
 def tsnow():
     return datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -736,49 +536,6 @@ def run_gigaam_with_diar(audio_path: str, hftoken: str, logfp: str, progress_cal
                 flog.write(error_msg + "\n")
                 flog.write(traceback.format_exc() + "\n")
                 raise RuntimeError(error_msg) from e2
-
-def detect_ollama_models():
-    models = []
-    try:
-        import requests
-        r = requests.get('http://127.0.0.1:11434/api/tags', timeout=1.5)
-        if r.ok:
-            data = r.json()
-            for item in data.get('models', []):
-                name = item.get('name')
-                if name: models.append(name)
-            if models: return sorted(set(models))
-    except Exception:
-        pass
-    
-    # REST API fallback
-    try:
-        p = subprocess.run(['ollama', 'list', '--json'], capture_output=True, text=True, 
-                          creationflags=CREATENOWINDOW)
-        if p.returncode == 0 and p.stdout.strip():
-            for line in p.stdout.splitlines():
-                try:
-                    obj = json.loads(line)
-                    n = obj.get('name')
-                    if n: models.append(n)
-                except Exception:
-                    continue
-            if models: return sorted(set(models))
-    except Exception:
-        pass
-    
-    # CLI table fallback
-    try:
-        p = subprocess.run(['ollama', 'list'], capture_output=True, text=True, 
-                          creationflags=CREATENOWINDOW)
-        if p.returncode == 0 and p.stdout:
-            for line in p.stdout.splitlines()[1:]:
-                cols = [c for c in line.split() if c]
-                if cols: models.append(cols[0])
-            if models: return sorted(set(models))
-    except Exception:
-        pass
-    return models
 
 def gpu_info_text():
     try:

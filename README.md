@@ -7,4 +7,6 @@
 | `Whisper/` | WhisperX + диаризация | Заброшен (конфликты torch/pyannote); `start.bat` указывает на старый путь `O:\AI\Whisper` |
 | `_archive/` | Старые промежуточные версии скриптов | Только для истории |
 
-Заметки: в `Gigachat_transcribe/gigaam_config.json` хранятся токен HuggingFace и пути к записям — не публиковать.
+Заметки: HF-токен читается из переменной окружения `HF_TOKEN` (не из конфига). `gigaam_config.json` содержит пути к записям и исключён из git.
+
+Структура `Gigachat_transcribe/`: `main.py` (модели, пайплайн, GUI), `app_config.py` (настройки), `exports.py` (SRT/VTT/JSON/DOCX), `ollama_utils.py` (список моделей Ollama).

@@ -1,0 +1,3 @@
+Если пишет ошибку про execution policy, надо разблокировать:
+
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass

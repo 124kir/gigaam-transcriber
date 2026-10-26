@@ -7,6 +7,28 @@
 - **Ollama** — саммари транскрипта локальной LLM, опционально
 - Экспорт: TXT, SRT, VTT, JSON, DOCX
 
+![Главное окно](docs/screenshot.png)
+
+## Установка
+
+Проверено на Windows 11, Python 3.10. Нужен [ffmpeg](https://ffmpeg.org/) в `PATH`, если работаете с mp3.
+
+```bat
+python -m venv venv
+venv\Scriptsctivate
+
+:: 1. PyTorch (с GPU; для CPU уберите --index-url)
+pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+
+:: 2. остальные зависимости
+pip install -r requirements.txt
+
+:: 3. GigaAM без проверки зависимостей (пакет заявляет torch<=2.5.1, но с 2.8 работает)
+pip install gigaam==0.1.0 --no-deps
+```
+
+Для саммари установите [Ollama](https://ollama.com/) и скачайте любую модель, например `ollama pull mistral:7b`.
+
 ## Запуск
 
 ```bat
@@ -29,7 +51,8 @@ setx HF_TOKEN "hf_..."
 | `app_config.py` | сохранение и загрузка настроек |
 | `exports.py` | разбор таймкодов, экспорт SRT/VTT/JSON/DOCX |
 | `ollama_utils.py` | поиск локальных моделей Ollama |
-| `tests/` | тесты (`pytest tests`) |
+| `requirements.txt` | зависимости с порядком установки |
+| `tests/` | тесты (`pip install pytest`, затем `pytest tests`) |
 
 `gigaam_config.json` создаётся приложением (пути к записям, выбор моделей) и не хранится в git.
 

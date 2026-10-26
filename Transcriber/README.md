@@ -11,7 +11,7 @@
 
 ## Установка
 
-Проверено на Windows 11, Python 3.10. Нужен [ffmpeg](https://ffmpeg.org/) в `PATH`, если работаете с mp3.
+Проверено на Windows 11, Python 3.10. Если mp3 не открываются, установите [ffmpeg](https://ffmpeg.org/) и добавьте его в `PATH`.
 
 ```bat
 python -m venv venv

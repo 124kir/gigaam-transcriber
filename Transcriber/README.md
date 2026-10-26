@@ -15,7 +15,7 @@
 
 ```bat
 python -m venv venv
-venv\Scriptsctivate
+venv\Scripts\activate
 
 :: 1. PyTorch (с GPU; для CPU уберите --index-url)
 pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128

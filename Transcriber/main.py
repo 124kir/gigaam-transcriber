@@ -1,6 +1,4 @@
-# transcribe_gui_gigaam.py
-# Полная замена WhisperX на GigaAM-v3 + pyannote диаризация
-# Твои Ollama модели (mistral:7b) для суммаризации остаются!
+# Transcriber: GigaAM-v3 + pyannote (диаризация) + Ollama (саммари)
 
 import os
 import sys
@@ -65,7 +63,7 @@ from exports import (format_srt_time, format_vtt_time, parse_transcript_timestam
 from ollama_utils import detect_ollama_models
 
 # -*- coding: utf-8 -*-
-TITLE = "GigaAM + Ollama GUI"
+TITLE = "Transcriber (GigaAM + Ollama)"
 STAGES = ["GigaAM 0%", "Диаризация 25%", "GigaAM 50%", "Суммаризация 75%", "Готово 100%"]
 STAGES_RU = ["GigaAM загрузка...", "Диаризация спикеров...", "GigaAM транскрипция...", "Ollama суммаризация...", "Готово!"]
 

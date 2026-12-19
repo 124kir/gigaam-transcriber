@@ -89,3 +89,16 @@ def test_sync():
     assert active(items,0)==1
     assert active(items,1)==2
     assert active(items,2) is None
+
+
+def test_lookup(tmp_path,db):
+    from lookup import lookup
+    (tmp_path/"a.mp3").write_bytes(b"abc")
+    c.scan(db,tmp_path)
+    with db:
+        c.save(db,1,[(1,2,"Нина","Сроки отчёта")],"test",0)
+        db.execute("insert into marks(file,pos,label) values(1,2,'Метка')")
+    assert lookup(db,'"сроки отчета"',False)[0][1]==1
+    assert lookup(db,"метка",False)[0][1]==2
+    assert not lookup(db,"нет",False)
+    assert c.search(db,"Нина сроки")

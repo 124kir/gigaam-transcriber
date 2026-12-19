@@ -89,13 +89,13 @@ def save(db, fid, items, source, expected):
                    ((fid,*item,rev,source) for item in items))
 
 
-def search(db, query, limit=200):
+def search(db, query, limit=200, morph=False, any_word=False):
+    from lookup import expression
     query = query.casefold().replace("ё","е")
     tokens = re.findall(r"\w+", query)
     if not tokens:
         return []
-    match = '"'+' '.join(tokens)+'"' if query.startswith('"') else ' AND '.join(
-        '"'+t+'"' for t in tokens)
+    match = '"'+' '.join(tokens)+'"' if query.startswith('"') else expression(tokens,morph,any_word)
     return db.execute("""select file,a,b,speaker,body,s.id,f.title from words
         join segments s on s.id=words.rowid join files f on f.id=s.file
         where words match ? order by rank limit ?""",(match,limit)).fetchall()

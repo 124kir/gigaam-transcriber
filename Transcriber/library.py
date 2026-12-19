@@ -65,7 +65,14 @@ class Library(Reading,tk.Tk):
         style.configure("Treeview",rowheight=29,font=("Segoe UI",10))
         style.configure("Treeview.Heading",font=("Segoe UI",10,"bold"))
         style.map("Treeview",background=[("selected","#175c91")])
-        self.configure(padx=10,pady=8)
+        style.configure(".",background="#eff3f9",foreground="#193854",font=("Segoe UI",10))
+        style.configure("TButton",background="#ffffff",borderwidth=0,padding=(6,5))
+        style.map("TButton",background=[("active","#cee6ff")])
+        style.configure("Treeview",fieldbackground="#ffffff",background="#ffffff",borderwidth=0)
+        style.map("Treeview",foreground=[("selected","white")],background=[("selected","#175c91")])
+        style.configure("TNotebook.Tab",padding=(12,5))
+        style.map("TNotebook.Tab",background=[("selected","#ffffff")])
+        self.configure(padx=10,pady=8,bg="#eff3f9")
         nav = bar(self)
         ttk.Label(nav,text="Аудиоархив",font=("Segoe UI",16,"bold")).pack(side="left",padx=8)
         button(nav,"+ Папка",self.add)
@@ -76,6 +83,16 @@ class Library(Reading,tk.Tk):
         self.model = tk.StringVar(value=self.pref("model","v2_rnnt"))
         ttk.Combobox(nav,textvariable=self.model,values=worker.MODELS,state="readonly",width=15).pack(side="left",padx=6)
         button(nav,"Обновить GigaAM",self.update_engine)
+        find = bar(self)
+        ttk.Label(find,text="Поиск по архиву",padding=(8,0)).pack(side="left")
+        self.query = ttk.Entry(find)
+        self.query.pack(side="left",expand=True,fill="x",padx=5)
+        self.query.bind("<Return>",lambda e:self.search())
+        self.bind("<Control-f>",lambda e:self.query.focus_set())
+        self.morph = tk.BooleanVar(value=(worker.HOME/".engines"/"morph").is_dir())
+        ttk.Checkbutton(find,text="Словоформы",variable=self.morph).pack(side="left")
+        button(find,"Найти",self.search)
+        self.find = find
         self.status = tk.StringVar(value="Добавьте папку с записями")
         ttk.Label(self,textvariable=self.status).pack(side="bottom",fill="x",pady=6)
         pane = ttk.Panedwindow(self,orient="horizontal")
@@ -85,6 +102,7 @@ class Library(Reading,tk.Tk):
         pane.add(left,weight=2)
         pane.add(self.right,weight=3)
         filters = bar(left)
+        ttk.Label(filters,text="Фильтр ").pack(side="left")
         self.filter = tk.StringVar(value=self.pref("filter",""))
         ttk.Entry(filters,textvariable=self.filter,width=19).pack(side="left",fill="x",expand=True)
         self.filter.trace_add("write",lambda *_: self.refresh())
@@ -201,6 +219,37 @@ class Library(Reading,tk.Tk):
             for root in db.execute("select * from roots").fetchall():
                 cat.scan(db,*root)
         self.task(work)
+
+    def search(self):
+        from lookup import lookup
+        query = self.query.get().strip()
+        morph = self.morph.get()
+        if query:
+            def work(db):
+                results = lookup(db,query,morph)
+                return lambda:self.results(results)
+            self.task(work)
+
+    def results(self,hits):
+        if not hits:
+            return messagebox.showinfo("Поиск","Совпадений нет")
+        win = tk.Toplevel(self)
+        win.title("Источники • двойной щелчок для перехода")
+        table = tree(win,{"Запись":180,"Время":120,"Источник":120,"Фрагмент":480})
+        for i,(fid,pos,title,speaker,body) in enumerate(hits):
+            table.insert("","end",iid=str(i),values=(title,stamp(pos),speaker,body))
+        detail = ttk.Label(win,wraplength=850,padding=10)
+        detail.pack(fill="x")
+        def select(event):
+            if table.selection():
+                detail.configure(text=hits[int(table.selection()[0])][4][:1500])
+        def open_hit(event):
+            if table.selection():
+                self.go(*hits[int(table.selection()[0])][:2])
+                win.destroy()
+        table.bind("<<TreeviewSelect>>",select)
+        table.bind("<Double-Button-1>",open_hit)
+        table.bind("<Return>",open_hit)
 
     def backup(self):
         name = filedialog.asksaveasfilename(defaultextension=".db")

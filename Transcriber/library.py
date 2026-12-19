@@ -1,5 +1,7 @@
 """Local audio archive. No model imports on startup."""
 import json
+import os
+import diarization as diar
 import queue
 import subprocess
 import threading
@@ -9,6 +11,8 @@ from pathlib import Path
 
 import catalog as cat
 import worker
+
+STATES={"queued":"В очереди","running":"Обработка","done":"Готово","error":"Ошибка","interrupted":"Прервано","cancelled":"Отменено"}
 from exports import format_vtt_time, export_json, export_srt, export_vtt, export_docx
 
 
@@ -93,6 +97,8 @@ class Library(Reading,tk.Tk):
         self.model = tk.StringVar(value=self.pref("model","v4_ctc" if (worker.ENGINE.parent/"weights/v4_ctc.ckpt").exists() else "v2_rnnt"))
         ttk.Combobox(nav,textvariable=self.model,values=worker.MODELS,state="readonly",width=15).pack(side="left",padx=6)
         button(nav,"Обновить GigaAM",self.update_engine)
+        self.cpu = tk.BooleanVar(value=self.pref("cpu","0")=="1")
+        ttk.Checkbutton(nav,text="CPU",variable=self.cpu).pack(side="left")
         find = bar(self)
         ttk.Label(find,text="Поиск по архиву",padding=(8,0)).pack(side="left")
         self.query = ttk.Entry(find)
@@ -140,6 +146,19 @@ class Library(Reading,tk.Tk):
         self.text.pack(fill="both",expand=True)
         self.summary = tk.Text(self.tabs,width=40,height=8,wrap="word",state="disabled")
         self.tabs.add(self.summary,text="Сводка")
+        speakers = ttk.Frame(self.tabs)
+        self.tabs.add(speakers,text="Спикеры")
+        options = bar(speakers)
+        self.diar_model = tk.StringVar(value=diar.LOCAL)
+        ttk.Combobox(options,textvariable=self.diar_model,values=[diar.LOCAL,diar.PYANNOTE],width=32,state="readonly").pack(side="left")
+        self.count = tk.IntVar(value=0)
+        ttk.Label(options,text=" Голосов (0 = авто) ").pack(side="left")
+        ttk.Spinbox(options,from_=0,to=50,width=3,textvariable=self.count).pack(side="left")
+        button(options,"Разделить",self.diarize)
+        self.diar_state = ttk.Label(speakers,wraplength=505,padding=6)
+        self.diar_state.pack(fill="x")
+        self.turns = tree(speakers,{"Начало":110,"Конец":110,"Голос":150})
+        self.turns.bind("<Double-Button-1>",lambda e:self.go(self.fid,self.spans[int(self.turns.selection()[0])][0]) if self.turns.selection() else None)
         self.setup_reader(bar,button)
         self.refresh()
         self.protocol("WM_DELETE_WINDOW",self.close)
@@ -149,6 +168,32 @@ class Library(Reading,tk.Tk):
         self.watch = tk.BooleanVar(value=self.pref("watch","0")=="1")
         self.autorun = tk.BooleanVar(value=self.pref("autorun","0")=="1")
         self.after(2000,self.monitor)
+
+    def diarize(self):
+        if not self.fid:
+            return messagebox.showinfo("Спикеры","Выберите запись")
+        model = self.diar_model.get()
+        if model==diar.PYANNOTE and not os.getenv("HF_TOKEN"):
+            return messagebox.showinfo("Доступ к pyannote",diar.ACCESS)
+        if model==diar.LOCAL and not diar.WEIGHTS.exists():
+            if messagebox.askyesno("WeSpeaker","Скачать проверяемую модель с Hugging Face (27 МБ)?"):
+                self.task(lambda db:diar.install())
+            return
+        if self.db.execute("select 1 from jobs where file=? and state in ('queued','running')",(self.fid,)).fetchone():
+            raise ValueError("Для этой записи уже есть задание")
+        worker.enqueue(self.db,[self.fid],model,"cpu" if self.cpu.get() else "auto",self.count.get())
+        self.refresh_turns()
+
+    def refresh_turns(self):
+        self.turns.delete(*self.turns.get_children())
+        self.spans = self.db.execute("""select start,end,speaker from turns t join files f
+            on t.file=f.id and t.digest=f.digest where f.id=? order by start""",(self.fid,)).fetchall()
+        for i,(a,b,label) in enumerate(self.spans):
+            self.turns.insert("","end",iid=str(i),values=(stamp(a),stamp(b),label))
+        job = self.db.execute("""select state,model,error from jobs where file=? and stage='diar'
+            order by id desc limit 1""",(self.fid,)).fetchone()
+        status = "Нет диаризации" if not job else f"{job[1]} · {STATES.get(job[0],job[0])} · {job[2] or ''}"
+        self.diar_state.configure(text=f"{status}  Интервалов: {len(self.spans)}. WeSpeaker группирует готовые реплики. Метки голосов требуют проверки.")
 
     def monitor(self):
         self.after(60000,self.monitor)
@@ -171,7 +216,7 @@ class Library(Reading,tk.Tk):
             self.player.close()
         with self.db:
             self.db.executemany("insert or replace into prefs values(?,?)",
-                                [("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get())])
+                                [("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get()),("cpu",str(int(self.cpu.get())))])
         self.db.close()
         if hasattr(self,"guard"):
             self.guard.close()
@@ -201,6 +246,8 @@ class Library(Reading,tk.Tk):
             kind,data = self.events.get()
             if kind=="started":
                 self.refresh()
+                if self.fid:
+                    self.refresh_turns()
                 continue
             if kind!="changed":
                 self.busy = False
@@ -292,6 +339,7 @@ class Library(Reading,tk.Tk):
 
     def scan(self):
         automatic = self.autorun.get()
+        device = "cpu" if self.cpu.get() else "auto"
         model = self.model.get()
         def work(db):
             errors = []
@@ -302,7 +350,7 @@ class Library(Reading,tk.Tk):
                     errors.append(str(exc))
             if automatic:
                 self.snapshot,eligible = worker.stable_files(db,self.snapshot)
-                worker.enqueue(db,eligible,model)
+                worker.enqueue(db,eligible,model,device)
             return " • ".join(errors) or "Сканирование завершено"
         self.task(work)
 
@@ -425,7 +473,7 @@ class Library(Reading,tk.Tk):
     def refresh(self):
         self.files.delete(*self.files.get_children())
         data = self.db.execute("""select f.*,coalesce(j.state,f.state) as status,
-            count(*) over(partition by digest) as copies from files f left join jobs j
+            count(*) over(partition by f.digest) as copies from files f left join jobs j
             on j.id=(select max(id) from jobs where file=f.id) and j.state!='done' order by f."""+self.sort).fetchall()
         self.stats.configure(text=f"Всего {len(data)}    С текстом {sum(bool(r['rev']) for r in data)}    Новых {sum(r['status']=='Новая' for r in data)}")
         for r in data:
@@ -448,20 +496,20 @@ class Library(Reading,tk.Tk):
         if model.startswith(("v3","v4")) and not worker.ENGINE.exists():
             return self.update_engine()
         if ids and messagebox.askyesno("Обработка",f"{model} · записей {len(ids)}. При первом запуске могут загружаться крупные веса. Предыдущий текст останется в истории. Продолжить?"):
-            worker.enqueue(self.db,ids,model)
+            worker.enqueue(self.db,ids,model,"cpu" if self.cpu.get() else "auto")
             self.refresh()
 
     def jobs(self):
         win = tk.Toplevel(self)
         win.title("Очередь и история")
         line = bar(win)
-        table = tree(win,{"Запись":200,"Модель":110,"Статус":100,"Ошибка":360})
+        table = tree(win,{"Запись":190,"Модель":195,"Статус":105,"Приоритет":90,"Ошибка":360})
         def reload():
             if win.winfo_exists():
                 sel = table.selection()
                 table.delete(*table.get_children())
-                for r in self.db.execute("select j.id,title,model,j.state,error from jobs j join files on file=files.id order by j.id desc"):
-                    table.insert("","end",iid=str(r[0]),values=(*r[1:4],r[4] or ""))
+                for r in self.db.execute("select j.id,title,model,j.state,priority,error from jobs j join files on file=files.id order by j.priority desc,j.id desc"):
+                    table.insert("","end",iid=str(r[0]),values=(r[1],r[2],STATES.get(r[3],r[3]),r[4],r[5] or ""))
                 table.selection_set(sel)
                 win.after(1200,reload)
         def cancel():
@@ -471,7 +519,12 @@ class Library(Reading,tk.Tk):
         button(line,"Пауза после текущей",self.paused.set)
         button(line,"Продолжить",self.paused.clear)
         button(line,"Отменить",cancel)
-        button(line,"Повторить",lambda:self.queue_files([self.db.execute("select file from jobs where id=?",(i,)).fetchone()[0] for i in table.selection()]))
+        def priority(delta):
+            with self.db:
+                self.db.executemany("update jobs set priority=priority+? where id=? and state='queued'",[(delta,i) for i in table.selection()])
+        button(line,"Приоритет +",lambda:priority(1))
+        button(line,"Приоритет −",lambda:priority(-1))
+        button(line,"Повторить этап",lambda:worker.resume(self.db,table.selection()))
         reload()
 
     def choose(self,event):
@@ -494,6 +547,7 @@ class Library(Reading,tk.Tk):
         self.summary.insert("end",self.record["summary"] or "Сводка отсутствует")
         self.summary.configure(state="disabled")
         self.render()
+        self.refresh_turns()
         if switched:
             self.open_media()
 

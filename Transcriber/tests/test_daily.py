@@ -76,3 +76,33 @@ os._exit(17)"""
     assert catalog.current(db,1)[0][-1]=="Готово"
     assert [r[0] for r in db.execute("select state from jobs order by id")]==["done","interrupted"]
     db.close()
+
+
+def test_overlaps_short_and_untimed():
+    from diarization import assign
+    items=[(0,.1,"","Да"),(.1,2,"","оба"),(2,3,"Ирина","имя"),(None,None,"","нет")]
+    turns=[(0,2,"SPEAKER_00"),(.1,3,"SPEAKER_01")]
+    assert [r[2] for r in assign(items,turns)]==["SPEAKER_00","","Ирина",""]
+    assert [r[3] for r in assign(items,turns)]==[r[3] for r in items]
+
+
+def test_retry_diar_only(tmp_path,monkeypatch):
+    import worker,diarization
+    monkeypatch.delenv("HF_TOKEN",raising=False)
+    db=catalog.connect(tmp_path/"data")
+    with db:
+        db.execute("insert into files(id,path,digest) values(1,'example','d')")
+        catalog.save(db,1,[(0,1,"","Правка")],"edit",0)
+        db.execute("insert into jobs(file,state) values(1,'done')")
+    with pytest.raises(ValueError,match="HF_TOKEN"):
+        worker.enqueue(db,[1],diarization.PYANNOTE)
+    worker.enqueue(db,[1],diarization.LOCAL,count=2)
+    with db:
+        db.execute("update jobs set state='running' where stage='diar'")
+    worker.recover(db)
+    worker.resume(db,[1,2])
+    assert [tuple(r) for r in db.execute("select stage,state from jobs order by id")]==[("asr","done"),("diar","queued")]
+    with db:
+        diarization.commit(db,1,1,"d",diarization.LOCAL,[(0,.9,"SPEAKER_00")])
+    assert catalog.current(db,1)==[(0,1,"SPEAKER_00","Правка")]
+    db.close()

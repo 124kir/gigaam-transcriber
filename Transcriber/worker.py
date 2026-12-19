@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import diarization
 
 RESOURCE = threading.Lock()
 
@@ -16,7 +18,7 @@ ENGINE = HOME/".engines"/"323ca6982c2238f9a7dd728e769dce09e1bcb908"
 MODELS = ("v2_rnnt","v2_ctc","v3_rnnt","v3_ctc","v3_e2e_rnnt","v3_e2e_ctc","v4_rnnt","v4_ctc")
 
 
-def recognize(path, model, output):
+def recognize(path, model, output, device='auto'):
     if model not in MODELS:
         raise ValueError("Неизвестная модель")
     if not model.startswith("v2"):
@@ -27,17 +29,38 @@ def recognize(path, model, output):
         gigaam._CACHE_DIR = str(ENGINE.parent/"weights")
     import main
     from exports import rows
+    if device=="cpu":
+        main.device = "cpu"
     main.SELECTED_GIGAAM_MODEL = model
     text = main.run_gigaam_simple(path,output+".log",os.getenv("HF_TOKEN",""))
     Path(output).write_text(json.dumps(list(rows(text)),ensure_ascii=False),encoding="utf8")
 
 
-def enqueue(db, ids, model):
-    if model not in MODELS:
+def enqueue(db, ids, model, device="auto", count=0):
+    stage = "asr" if model in MODELS else "diar"
+    if stage=="diar" and model not in (diarization.LOCAL,diarization.PYANNOTE):
         raise ValueError("Неизвестная модель")
+    if model==diarization.PYANNOTE and not os.getenv("HF_TOKEN"):
+        raise ValueError(diarization.ACCESS)
+    if not 0<=count<=50 or device not in ("auto","cpu"):
+        raise ValueError("Некорректные параметры")
     with db:
-        db.executemany("insert or ignore into jobs(file,model,state) values(?,?,'queued')",
-                       [(fid,model) for fid in ids])
+        for fid in ids:
+            if model==diarization.LOCAL and not db.execute(
+                "select 1 from segments where file=? and a is not null",(fid,)).fetchone():
+                raise ValueError("Для WeSpeaker сначала получите текст с таймкодами")
+            cur = db.execute("""insert or ignore into jobs(file,model,state,stage,device,digest,revision)
+                select id,?,'queued',?,?,digest,rev from files where id=?""",(model,stage,device,fid))
+            if cur.rowcount and count:
+                db.execute("insert into prefs values(?,?)",(f"speakers:{cur.lastrowid}",str(count)))
+
+
+def resume(db,ids):
+    with db:
+        for jid in ids:
+            db.execute("""update or ignore jobs set state='queued',error=null
+             where id=? and state in ('interrupted','error','cancelled') and
+             exists(select 1 from files where id=jobs.file and digest is jobs.digest and rev=jobs.revision)""",(jid,))
 
 
 def stable_files(db,previous):
@@ -77,11 +100,13 @@ def recover(db):
 
 
 def process(db,stop,events=None):
-    job = db.execute("""select j.id,j.file,j.model,f.path,f.rev,f.size,f.stamp
-        from jobs j join files f on f.id=j.file where j.state='queued' order by j.id limit 1""").fetchone()
+    job = db.execute("""select j.id,j.file,j.model,f.path,f.rev,f.size,f.stamp,j.stage,j.device,j.digest,j.revision,f.digest
+        from jobs j join files f on f.id=j.file where j.state='queued' order by j.priority desc,j.id limit 1""").fetchone()
     if not job:
         return False
-    jid,fid,model,path,rev,size,stamp = job
+    jid,fid,model,path,rev,size,stamp,stage,device,digest,expected,actual = job
+    path = os.path.abspath(path)
+    started = time.monotonic()
     with db:
         if not db.execute("update jobs set state='running' where id=? and state='queued'",(jid,)).rowcount:
             return False
@@ -90,6 +115,8 @@ def process(db,stop,events=None):
         events.put(("started",None))
 
     def check_file():
+        if expected is not None and (expected!=rev or digest!=actual):
+            raise ValueError("Файл или текст изменился. Создайте новое задание")
         st = Path(path).stat()
         if (st.st_size,st.st_mtime_ns)!=(size,stamp) or not size:
             raise ValueError("Файл изменился или пуст. Повторите сканирование")
@@ -98,7 +125,11 @@ def process(db,stop,events=None):
         check_file()
         with tempfile.TemporaryDirectory(dir=HOME/".archive") as tmp:
             out = Path(tmp)/"result.json"
-            with subprocess.Popen([sys.executable,__file__,path,model,str(out)],
+            if stage=="diar":
+                count = db.execute("select value from prefs where key=?",(f"speakers:{jid}",)).fetchone()
+                intervals = [tuple(r) for r in db.execute("select a,b from segments where file=? order by id",(fid,))]
+                (Path(tmp)/"diar.json").write_text(json.dumps(dict(count=int(count[0]) if count else 0,intervals=intervals)))
+            with subprocess.Popen([sys.executable,__file__,path,model,device,str(out)],
                                   cwd=tmp,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as child:
                 while child.poll() is None:
@@ -113,7 +144,11 @@ def process(db,stop,events=None):
         with db:
             if not db.execute("update jobs set state='done' where id=? and state='running'",(jid,)).rowcount:
                 return True
-            save(db,fid,result,model,rev)
+            if stage=="diar":
+                diarization.commit(db,fid,rev,actual,model,result)
+            else:
+                save(db,fid,result,model,rev)
+            db.execute("update jobs set elapsed=? where id=?",(time.monotonic()-started,jid))
     except Exception as exc:
         with db:
             db.execute("update jobs set state=?,error=? where id=? and state='running'",
@@ -134,10 +169,27 @@ def run(database,stop,paused,events):
 
 if __name__=="__main__":
     try:
-        recognize(*sys.argv[1:])
+        path,model,device,out = sys.argv[1:]
+        if model in MODELS:
+            try:
+                recognize(path,model,out,device)
+            except RuntimeError as err:
+                if device=="cpu" or "out of memory" not in str(err).lower():
+                    raise
+                import main,torch
+                main.GIGA_MODEL = None
+                torch.cuda.empty_cache()
+                recognize(path,model,out,"cpu")
+        else:
+            result = diarization.run(path,model,device,json.loads(Path("diar.json").read_text()))
+            Path(out).write_text(json.dumps(result),encoding="utf8")
     except Exception as exc:
         msg = type(exc).__name__ + ". Проверьте модель, память и доступ к весам."
-        if "HF_TOKEN" in str(exc):
+        if model==diarization.PYANNOTE:
+            msg = type(exc).__name__+". "+diarization.ACCESS
+        elif model==diarization.LOCAL:
+            msg = type(exc).__name__+". Проверьте WeSpeaker, FFmpeg и метки реплик длиной от 0,35 с"
+        elif "HF_TOKEN" in str(exc):
             msg = "Для v2 требуется HF_TOKEN и доступ к pyannote"
         Path(sys.argv[-1]).with_suffix(".error").write_text(msg,encoding="utf8")
         sys.exit(1)

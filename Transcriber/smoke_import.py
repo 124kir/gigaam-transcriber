@@ -50,6 +50,16 @@ def check(root):
             assert counts()==before
             assert all(digest(src)==sha for src,sha in sources.items())
             print("files versions segments",before,"verified sources",len(sources))
+            if args.diar:
+                import worker, threading, diarization
+                media = db.execute("select id from files order by duration desc limit 1").fetchone()[0]
+                original = [row[:2]+row[3:] for row in catalog.current(db,media)]
+                worker.enqueue(db,[media],diarization.LOCAL)
+                worker.process(db,threading.Event())
+                state,error,elapsed = db.execute("select state,error,elapsed from jobs").fetchone()
+                print(state,error,elapsed,db.execute("select count(*),count(distinct speaker) from turns").fetchone()[:])
+                assert state=="done"
+                assert original==[row[:2]+row[3:] for row in catalog.current(db,media)]
         finally:
             db.close()
 
@@ -57,5 +67,6 @@ def check(root):
 if __name__=="__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--configured-recordings",action="store_true",required=True)
-    parser.parse_args()
+    parser.add_argument("--diar",action="store_true")
+    args = parser.parse_args()
     check(Path(json.loads(Path("gigaam_config.json").read_text(encoding="utf8"))["files"][0]).parent)

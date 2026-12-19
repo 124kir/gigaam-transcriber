@@ -7,7 +7,7 @@ from catalog import backup
 
 
 def check(db):
-    if db.execute("pragma user_version").fetchone()[0]!=1:
+    if db.execute("pragma user_version").fetchone()[0] not in (1,2):
         raise ValueError("Неподдерживаемая версия каталога")
     if db.execute("pragma integrity_check").fetchone()[0]!="ok" or db.execute("pragma foreign_key_check").fetchone():
         raise ValueError("Нарушена целостность базы")

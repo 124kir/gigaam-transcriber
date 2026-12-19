@@ -1,6 +1,8 @@
 """Local catalog. Each worker owns a connection."""
 from collections import Counter
-import hashlib
+import subprocess
+import math
+from migration import upgrade, digest as fingerprint
 import json
 import os
 import re
@@ -17,7 +19,7 @@ def connect(path):
     db.row_factory = sqlite3.Row
     db.execute("pragma foreign_keys=on")
     version = db.execute("pragma user_version").fetchone()[0]
-    if version > 1:
+    if version > 2:
         raise ValueError("Нужна новая версия приложения")
     if not version:
         db.execute("pragma journal_mode=wal")
@@ -49,6 +51,8 @@ def connect(path):
         pragma user_version=1;
         commit;
         """)
+    if version < 2:
+        upgrade(db,version)
     return db
 
 
@@ -69,8 +73,7 @@ def current(db, fid):
         "select a,b,speaker,body from segments where file=? order by id", (fid,))]
 
 
-def save(db, fid, items, source, expected):
-    """Caller owns the transaction. Reject late recognition results."""
+def validate_items(items):
     if not items:
         raise ValueError("Нет текста")
     for a,b,s,t in items:
@@ -79,6 +82,11 @@ def save(db, fid, items, source, expected):
         if (a,b) != (None,None) and not (isinstance(a,(float,int)) and isinstance(b,(float,int))
                                         and 0 <= a < b < float("inf")):
             raise ValueError("Проверьте границы сегмента")
+
+
+def save(db, fid, items, source, expected):
+    """Caller owns the transaction. Reject late recognition results."""
+    validate_items(items)
     if not db.execute("""update files set rev=rev+1,state='Готово',summary=''
                        where id=? and rev=?""", (fid,expected)).rowcount:
         raise ValueError("Версия изменилась, откройте запись заново")
@@ -153,7 +161,8 @@ def read_result(path):
 def import_old(db, fid, path, folders):
     name = path.stem.strip(" ._") or "audio"
     pattern = re.compile(re.escape("gigaam_"+name+"_")+r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d$")
-    for folder in sorted((p for p in folders if pattern.fullmatch(p.name)),reverse=True):
+    unique = {}
+    for folder in sorted((p for p in folders if pattern.fullmatch(p.name))):
         base = folder/(name+"_transcript")
         for ext in (".json",".txt",".srt",".vtt",".docx","_raw.txt"):
             src = Path(str(base)+ext)
@@ -166,16 +175,41 @@ def import_old(db, fid, path, folders):
                     brief = summary.read_text(encoding="utf-8-sig") if summary.is_file() else ""
                 except (OSError,UnicodeError):
                     brief = ""
-                save(db,fid,items,str(src),0)
+                validate_items(items)
+                key = json.dumps(items,ensure_ascii=False)
+                unique.pop(key,None)
+                unique[key] = (src,items,brief)
             except (BadZipFile,OSError,ValueError,TypeError,KeyError,AttributeError,IndexError):
                 continue
-            db.execute("update files set summary=? where id=?",(brief,fid))
-            if not any(a is not None for a,*_ in items):
-                db.execute("update files set state='Без меток' where id=?",(fid,))
-            return
+            break
+    for rev,(src,items,brief) in enumerate(unique.values()):
+        save(db,fid,items,str(src),rev)
+        if brief:
+            db.execute("insert into analyses(file,rev,payload) values(?,?,?)",
+                       (fid,rev+1,json.dumps({"summary":brief,"source":str(src),"items":[]},ensure_ascii=False)))
+        db.execute("update files set summary=? where id=?",(brief,fid))
+        if not any(a is not None for a,*_ in items):
+            db.execute("update files set state='Без меток' where id=?",(fid,))
 
 
-def scan(db, root, deep=True, exclude=""):
+def duration(path):
+    try:
+        proc = subprocess.run(["ffprobe","-v","error","-protocol_whitelist","file,pipe",
+            "-select_streams","a:0","-show_entries","stream=index:format=duration",
+            "-of","json",str(path)],capture_output=True,timeout=20,
+            creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        data = json.loads(proc.stdout)
+        value = float(data["format"]["duration"])
+        if proc.returncode or not data["streams"] or not math.isfinite(value) or value<=0:
+            raise ValueError()
+        return value,None
+    except FileNotFoundError:
+        return None,"Не найден ffprobe"
+    except (OSError,ValueError,TypeError,KeyError,subprocess.TimeoutExpired):
+        return None,"Не удалось прочитать аудиодорожку"
+
+
+def scan(db, root, deep=True, exclude="", probe=True):
     def fail(error):
         raise error
     seen = set()
@@ -196,16 +230,15 @@ def scan(db, root, deep=True, exclude=""):
             st = path.stat()
             meta = st.st_size,st.st_mtime_ns
             old = db.execute("select * from files where path=?",(key,)).fetchone()
-            if old and meta == (old["size"],old["stamp"]) and old["rev"] and old["state"]!="Недоступен":
+            unchanged = old and meta==(old["size"],old["stamp"])
+            need_probe = probe and (not unchanged or (old["duration"] is None and not old["probe_error"]))
+            info = duration(path) if need_probe else None
+            if unchanged and not need_probe and old["rev"] and old["state"]!="Недоступен":
                 continue
             if old and meta == (old["size"],old["stamp"]):
                 digest = old["digest"]
             else:
-                h = hashlib.sha256()
-                with path.open("rb") as stream:
-                    for part in iter(lambda:stream.read(1048576),b""):
-                        h.update(part)
-                digest = h.hexdigest()
+                digest = fingerprint(path)
                 after = path.stat()
                 if meta != (after.st_size,after.st_mtime_ns):
                     continue
@@ -222,8 +255,13 @@ def scan(db, root, deep=True, exclude=""):
                         state = "Проверить" if old["rev"] else "Новая"
                     db.execute("update files set size=?,stamp=?,digest=?,state=? where id=?",
                                (*meta,digest,state,fid))
-                if (not old or not old["rev"]) and stems[path.stem.casefold()]==1:
-                    import_old(db,fid,path,folders)
+                if info:
+                    db.execute("update files set duration=?,probe_error=? where id=?",(*info,fid))
+                if not old or not old["rev"]:
+                    if stems[path.stem.casefold()]==1:
+                        import_old(db,fid,path,folders)
+                    elif any(f.name.startswith("gigaam_"+path.stem+"_") for f in folders):
+                        db.execute("update files set state='Неоднозначно' where id=?",(fid,))
     with db:
         db.executemany("update files set state='Недоступен' where path=?",
                        [(r[0],) for r in db.execute("select path from files where root=?",(str(root),))

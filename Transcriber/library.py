@@ -218,9 +218,45 @@ class Library(Reading,tk.Tk):
     def add(self):
         path = filedialog.askdirectory()
         if path:
+            from migration import preview
+            root = str(Path(path))
+            def review(db):
+                rows = preview(db,root)
+                return lambda:self.preview(root,rows)
+            self.task(review)
+
+    def preview(self,root,rows):
+        win = tk.Toplevel(self)
+        win.title("Предпросмотр импорта")
+        ttk.Label(win,text=f"{root}   •   {len(rows)} записей",padding=8).pack()
+        actions = bar(win)
+        table = tree(win,{"Файл":320,"Состояние":150,"Копии":110,"Действие":180})
+        for row in rows:
+            table.insert("","end",values=row)
+        def confirm():
+            if self.busy:
+                return
             with self.db:
-                self.db.execute("insert or ignore into roots values(?,1,'')",(str(Path(path)),))
+                self.db.execute("insert or ignore into roots values(?,1,'')",(root,))
+            win.destroy()
             self.scan()
+        button(actions,"Добавить и импортировать",confirm)
+        button(actions,"Отмена",win.destroy)
+
+    def move_root(self,old):
+        from migration import relocate
+        target = filedialog.askdirectory()
+        if target:
+            def confirm(count):
+                if messagebox.askyesno("Смена пути",f"Совпали SHA-256 для {count} файлов. Изменить только пути в базе?"):
+                    def apply(db):
+                        relocate(db,old,target,True)
+                        return "Пути обновлены"
+                    self.task(apply)
+            def review(db):
+                count = relocate(db,old,target)
+                return lambda:confirm(count)
+            self.task(review)
 
     def roots(self):
         win = tk.Toplevel(self)
@@ -250,6 +286,7 @@ class Library(Reading,tk.Tk):
                         self.db.execute("update roots set deep=?,exclude=? where path=?",(r.get(),e.get(),p))
                 win.destroy()
             button(line,"Сохранить",apply)
+            button(line,"Сменить путь",lambda p=path:(win.destroy(),self.move_root(p)))
             button(line,"Не наблюдать",lambda fn=apply:fn(remove=True))
         ttk.Label(win,text="Исключения вводите через ;  •  Удаление из наблюдения сохраняет записи").pack()
 

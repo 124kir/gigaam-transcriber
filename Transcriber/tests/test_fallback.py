@@ -44,7 +44,7 @@ def test_diar_last_fallback_does_not_repeat_the_same_longform_call():
                  mock.patch.object(main, "DIAR_MODEL", object()), \
                  mock.patch.object(main, "load_gigaam_models", return_value=None), \
                  mock.patch.object(main, "load_diarization_model", return_value=None), \
-                 mock.patch.object(main.torchaudio, "load",
+                 mock.patch.object(main, "audio_load",
                                    side_effect=RuntimeError("audio load failed")):
                 try:
                     main.run_gigaam_with_diar("fake.wav", "token", logfp)
@@ -71,7 +71,7 @@ def test_gigaam_loader_can_use_module_level_sys_before_loading_model():
     main.GIGAAM_MODEL_NAME = 'rnnt'
     main.SELECTED_GIGAAM_MODEL = 'rnnt'
     try:
-        with mock.patch.dict(os.environ, {}, clear=True), \
+        with mock.patch.object(main, "device", "cpu"), mock.patch.dict(os.environ, {}, clear=True), \
              mock.patch.object(main, '_load_gigaam_model', return_value=fake_loaded_model):
             main.load_gigaam_models('test-token')
         assert main.GIGA_MODEL is fake_loaded_model

@@ -2,3 +2,7 @@ venv/
 __pycache__/
 *.pyc
 gigaam_config.json
+
+.engines/
+.archive/
+.pytest_cache/

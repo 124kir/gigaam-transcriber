@@ -1,0 +1,70 @@
+import json
+from types import SimpleNamespace
+import pytest
+import catalog as c
+from exports import export_srt, export_json, export_vtt, format_srt_time, rows
+from main import timed
+
+
+@pytest.fixture
+def db(tmp_path):
+    connection = c.connect(tmp_path/"data.db")
+    yield connection
+    connection.close()
+
+
+def test_import_versions(tmp_path,db):
+    audio = tmp_path/"Встреча №1.mp3"
+    audio.write_bytes(b"abc")
+    folder = tmp_path/"gigaam_Встреча №1_2026-01-02_10-10-10"
+    folder.mkdir()
+    (folder/"Встреча №1_transcript.json").write_text("bad")
+    (folder/"Встреча №1_transcript.txt").write_text("SPEAKER_01 [3.1-9s] Ёлка",encoding="utf8")
+    c.scan(db,tmp_path)
+    c.scan(db,tmp_path)
+    assert len(c.search(db,"елка"))==1
+    assert c.current(db,1)==[(3.1,9,"SPEAKER_01","Ёлка")]
+    with db:
+        c.save(db,1,[(None,None,"Я","Ветер")],"edit",1)
+    with pytest.raises(ValueError),db:
+        c.save(db,1,[(None,None,"","abc")],"late",1)
+    assert not c.search(db,"Ёлка") and len(c.search(db,"ветер"))==1
+    assert db.execute("select count(*) from versions").fetchone()[0]==2
+    audio.write_bytes(b"abcd")
+    c.scan(db,tmp_path)
+    assert db.execute("select state from files").fetchone()[0]=="Изменён"
+    c.backup(db,tmp_path/"copy")
+    copy = c.connect(tmp_path/"copy")
+    assert c.current(copy,1)==c.current(db,1)
+    copy.close()
+
+
+@pytest.mark.parametrize("export",[export_srt,export_vtt])
+def test_no_guesses(tmp_path,export):
+    path = tmp_path/"out"
+    assert not export("[1-2] текст\nдругое",path)
+    assert not path.exists()
+    assert export_json("слова",path)
+    assert json.loads(path.read_text(encoding="utf8"))["transcript"][0]["start"] is None
+
+
+def test_formats():
+    assert format_srt_time(3599.9999)=="01:00:00,000"
+    old = [{"transcription":"да","boundaries":[2.222,5]}]
+    new = SimpleNamespace(segments=[SimpleNamespace(text="да",start=2.222,end=5)])
+    assert timed(old)==timed(new)=="[2.222-5.000s] да"
+    assert list(rows("текст"))==[(None,None,"","текст")]
+
+
+@pytest.mark.parametrize("ext",[".vtt",".srt"])
+def test_legacy(tmp_path,ext):
+    file = tmp_path/("a"+ext)
+    file.write_text("1\n00:00:00,000 --> 00:00:03,000\nabc",encoding="utf8")
+    assert c.read_result(file)==[(None,None,"","abc")]
+
+
+def test_duplicates(tmp_path,db):
+    for name in ("a.wav","b.mp4"):
+        (tmp_path/name).write_bytes(b"abc")
+    c.scan(db,tmp_path)
+    assert db.execute("select count(distinct digest),count(*) from files").fetchone()[:]==(1,2)

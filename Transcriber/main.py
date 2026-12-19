@@ -23,7 +23,6 @@ if _running_this_file and os.path.isfile(_venv_python) and os.path.normcase(sys.
 
 import json
 import ctypes
-import torch
 from contextlib import contextmanager
 
 # В Windows консоль часто остаётся в cp1251 даже после `chcp 65001`.
@@ -48,13 +47,10 @@ import queue
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import tempfile
-import torchaudio
 from typing import List, Tuple
-from transformers import AutoModel
 # Ленивый импорт pyannote - загружается только при необходимости
 # from pyannote.audio import Pipeline
 # import pyannote.core
-import soundfile as sf
 import warnings
 
 from app_config import CONFIG_FILE, load_config, save_config
@@ -112,9 +108,17 @@ GIGAAM_MODEL_NAME = 'rnnt'
 @contextmanager
 def _gigaam_legacy_torch_load():
     """Временно включить режим загрузки checkpoint, используемый GigaAM 0.1.0."""
+    if "torch" not in sys.modules or GIGAAM_MODEL_NAME.startswith(("v3_", "v4_")):
+        yield
+        return
+    import torch
     original_torch_load = torch.load
 
+    owner = threading.get_ident()
+
     def trusted_checkpoint_load(*args, **load_kwargs):
+        if threading.get_ident() != owner:
+            return original_torch_load(*args, **load_kwargs)
         # lightning/pyannote передаёт weights_only=None явно.
         if load_kwargs.get("weights_only") is None:
             load_kwargs["weights_only"] = False
@@ -137,6 +141,9 @@ def _load_gigaam_model(model_type, **kwargs):
     явно разрешаем старый режим только на время этой загрузки.
     """
     global gigaam
+    model_type = {"ctc": "v2_ctc", "rnnt": "v2_rnnt"}.get(model_type, model_type)
+    if model_type.startswith(("v3_", "v4_")):
+        return __import__("gigaam").load_model(model_type, **kwargs)
     if gigaam is None:
         from io import StringIO
         old_stderr = sys.stderr
@@ -159,17 +166,31 @@ def _transcribe_gigaam_longform(model, audio_path):
 STOP_FLAG = False
 UI_CALLBACK = None  # Функция для обновления UI
 
-# Определяем устройство для вычислений
-if torch.cuda.is_available():
-    device = "cuda"
-    print(f"✅ CUDA доступна: {torch.cuda.get_device_name(0)}")
-    print(f"   CUDA версия: {torch.version.cuda}")
-else:
-    device = "cpu"
-    print("⚠️ CUDA недоступна, используется CPU")
+device = None
+
+
+def audio_load(path):
+    import torchaudio
+    return torchaudio.load(path)
+
+
+def longform_rows(result):
+    for item in getattr(result, "segments", result):
+        if isinstance(item, dict):
+            yield (*item["boundaries"], item["transcription"])
+        else:
+            yield item.start, item.end, item.text
+
+
+def timed(result):
+    return "\n".join(f"[{a:.3f}-{b:.3f}s] {t}" for a,b,t in longform_rows(result))
+
 
 def load_gigaam_models(hf_token):
     global GIGA_MODEL, device, GIGAAM_MODEL_NAME
+    if device is None:
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
     selected_model = getattr(sys.modules[__name__], 'SELECTED_GIGAAM_MODEL', GIGAAM_MODEL_NAME)
     if GIGA_MODEL is not None and GIGAAM_MODEL_NAME != selected_model:
         GIGA_MODEL = None
@@ -178,7 +199,7 @@ def load_gigaam_models(hf_token):
         # Устанавливаем токен в переменную окружения
         if hf_token and hf_token.strip():
             os.environ["HF_TOKEN"] = hf_token.strip()
-        elif "HF_TOKEN" not in os.environ:
+        elif not selected_model.startswith(("v3_", "v4_")) and "HF_TOKEN" not in os.environ:
             # Пытаемся использовать токен из переменной окружения, если он там есть
             hf_token = os.environ.get("HF_TOKEN", "")
             if not hf_token:
@@ -267,6 +288,7 @@ def load_gigaam_models(hf_token):
         print(f"✅ GigaAM готов на {device}!")
 
 def load_diarization_model(hf_token):
+    import torch
     global DIAR_MODEL, device
     if DIAR_MODEL is None:
         if not hf_token or hf_token.strip() == "":
@@ -344,7 +366,7 @@ def run_gigaam_simple(audio_path: str, logfp: str, hf_token: str = "") -> str:
                 # Внутренний VAD GigaAM загружает pyannote checkpoint
                 # через старый torch.load без weights_only.
                 with _gigaam_legacy_torch_load():
-                    result = GIGA_MODEL.transcribe_longform(audio_path)
+                    result = list(longform_rows(GIGA_MODEL.transcribe_longform(audio_path)))
                 flog.write(f"transcribe_longform завершен, получено {len(result) if result else 0} сегментов\n")
             except (AttributeError, RuntimeError) as e:
                 # Восстанавливаем stderr для вывода ошибки
@@ -363,7 +385,7 @@ def run_gigaam_simple(audio_path: str, logfp: str, hf_token: str = "") -> str:
                         load_gigaam_models(hf_token)
                         flog.write("✅ Модель перезагружена на CPU\n")
                         # Пробуем транскрипцию снова на CPU
-                        result = _transcribe_gigaam_longform(GIGA_MODEL, audio_path)
+                        result = list(longform_rows(_transcribe_gigaam_longform(GIGA_MODEL, audio_path)))
                         flog.write(f"✅ Транскрипция на CPU успешна, получено {len(result) if result else 0} сегментов\n")
                     except Exception as e2:
                         flog.write(f"❌ Ошибка даже на CPU: {e2}\n")
@@ -377,10 +399,8 @@ def run_gigaam_simple(audio_path: str, logfp: str, hf_token: str = "") -> str:
                 sys.stderr = old_stderr
             
             transcript = []
-            for utterance in result:
-                text = utterance["transcription"]
-                start, end = utterance["boundaries"]
-                transcript.append(f"[{start:.1f}-{end:.1f}s] {text}")
+            for start, end, text in result:
+                transcript.append(f"[{start:.3f}-{end:.3f}s] {text}")
             
             full_text = "\n".join(transcript)
             flog.write(f"✅ GigaAM longform: {len(full_text)} символов\n")
@@ -404,7 +424,8 @@ def run_gigaam_with_diar(audio_path: str, hftoken: str, logfp: str, progress_cal
         
         try:
             # Загружаем аудио
-            waveform, sample_rate = torchaudio.load(audio_path)
+            waveform, sample_rate = audio_load(audio_path)
+            import torch, torchaudio
             if sample_rate != 16000:
                 resampler = torchaudio.transforms.Resample(sample_rate, 16000)
                 waveform = resampler(waveform)
@@ -479,7 +500,7 @@ def run_gigaam_with_diar(audio_path: str, hftoken: str, logfp: str, progress_cal
                     try:
                         result = _transcribe_gigaam_longform(GIGA_MODEL, tmp_path)
                         # transcribe_longform возвращает список [{'transcription': 'text', 'boundaries': (start, end)}, ...]
-                        transcript = ' '.join([r['transcription'] for r in result])
+                        transcript = ' '.join(t for _,_,t in longform_rows(result))
                     except Exception as e:
                         flog.write(f"⚠️ transcribe_longform для сегмента не сработал: {e}, пробуем transcribe...")
                         transcript = GIGA_MODEL.transcribe(tmp_path)
@@ -490,7 +511,7 @@ def run_gigaam_with_diar(audio_path: str, hftoken: str, logfp: str, progress_cal
                         pass
                 
                 speaker_id = speaker[-2:] if len(speaker) >= 2 else speaker[:2]
-                full_transcript.append(f"SPEAKER_{speaker_id} [{start:.1f}-{end:.1f}s] {transcript.strip()}")
+                full_transcript.append(f"SPEAKER_{speaker_id} [{start:.3f}-{end:.3f}s] {transcript.strip()}")
                 flog.write(f"SPEAKER_{speaker_id}: {transcript}\n")
                 
                 # Показываем прогресс
@@ -505,7 +526,7 @@ def run_gigaam_with_diar(audio_path: str, hftoken: str, logfp: str, progress_cal
                 flog.write("Fallback: вся аудио одним куском через transcribe_longform\n")
                 try:
                     long_result = _transcribe_gigaam_longform(GIGA_MODEL, audio_path)
-                    result = ' '.join([r['transcription'] for r in long_result])
+                    result = timed(long_result)
                 except Exception as e:
                     flog.write(f"⚠️ transcribe_longform не сработал: {e}")
                     result = GIGA_MODEL.transcribe(audio_path)
@@ -526,7 +547,7 @@ def run_gigaam_with_diar(audio_path: str, hftoken: str, logfp: str, progress_cal
             try:
                 flog.write("Критический fallback: пробуем transcribe_longform для всего файла...\n")
                 long_result = _transcribe_gigaam_longform(GIGA_MODEL, audio_path)
-                transcript = ' '.join([r['transcription'] for r in long_result])
+                transcript = timed(long_result)
                 flog.write(f"✅ Fallback transcribe_longform: {len(transcript)} символов\n")
                 return transcript
             except Exception as e2:
@@ -536,6 +557,7 @@ def run_gigaam_with_diar(audio_path: str, hftoken: str, logfp: str, progress_cal
                 raise RuntimeError(error_msg) from e2
 
 def gpu_info_text():
+    import torch
     try:
         lines = []
         lines.append(f"PyTorch: {torch.__version__}")
@@ -903,7 +925,6 @@ class App(tk.Tk):
     
     def refresh_ollama_models(self):
         self.combo_ollama.configure(state='disabled')
-        self.combo_ollama.set('')
         self.combo_ollama['values'] = []
         self.log_gui("🔄 Обновление Ollama...")
         threading.Thread(target=self.refresh_ollama_models_worker, daemon=True).start()

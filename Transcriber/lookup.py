@@ -29,10 +29,13 @@ def expression(tokens,morph,any_word=False):
                      for t in tokens[:16])
 
 
-def lookup(db,query,morph):
+def lookup(db,query,morph,embedding="",limit=200):
     import catalog
-    hits = [(h["file"],h["a"],h["title"],h["speaker"],h["body"]) for h in
-            catalog.search(db,query,morph=morph)]
+    lexical = catalog.search(db,query,limit,morph=morph,any_word=bool(embedding))
+    if embedding and not query.startswith('"'):
+        import semantic
+        lexical = semantic.hybrid(db,query,lexical,embedding,limit)
+    hits = [(h["file"],h["a"],h["title"],h["speaker"],h["body"]) for h in lexical]
     key = query.casefold().replace("ё","е").strip('"')
     for fid,title,notes,tags,summary in db.execute("select id,title,notes,tags,summary from files"):
         for kind,text in (("Запись",title),("Заметка",notes),("Теги",tags),("Сводка",summary)):

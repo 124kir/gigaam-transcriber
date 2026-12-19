@@ -17,8 +17,10 @@ with subprocess.Popen(["ollama","serve"],env=env,stderr=subprocess.DEVNULL) as p
             cat.save(db,1,[(1,4,"Иван","Анна подготовит отчёт в пятницу."),(6,9,"Иван","Бюджет утверждён.")],"demo",0)
         for task,fid in [("Совещание. Найди поручения и решения",1),("Кто подготовит отчёт?",None)]:
             t = time.perf_counter()
-            result = ai.analyze(db,"qwen2.5:14b",task,fid)
+            result = ai.analyze(db,"qwen2.5:14b",task,fid,embedding="multilingual-e5-small")
             print(result,time.perf_counter()-t,flush=True)
+            if fid:
+                assert any("Бюджет" in h[4] for h in result)
             assert result and any("Анна" in h[4] for h in result)
     finally:
         process.terminate()

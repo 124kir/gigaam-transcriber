@@ -35,6 +35,31 @@ def export_table(path,header,rows):
             csv.writer(file,delimiter=";").writerows(data)
 
 
+def records(db):
+    seen = set()
+    for fid,rev,payload,title,stamp,current in db.execute("""select file,h.rev,payload,title,stamp,f.rev
+        from analyses h join files f on h.file=f.id order by h.id desc"""):
+        data = json.loads(payload)
+        for n,item in enumerate(data["items"]):
+            if item["kind"]!="Поручение":
+                continue
+            sid,quote = item["id"],item["quote"]
+            key = f"review:{fid}:{sid}:{quote}"
+            old_key = f"task:{sid}:{n}:{quote}"
+            row = db.execute("select a,body from segments where file=? and id=?",(fid,sid)).fetchone()
+            saved = db.execute("select value from prefs where key in (?,?) order by key limit 1",(key,old_key)).fetchone()
+            if key in seen or (not row and not saved):
+                continue
+            seen.add(key)
+            values = json.loads(saved[0]) if saved else [quote,item["owner"],item["due"],"Проверить",""]
+            pos = row[0] if row and quote in row[1] else None
+            if not row:
+                title_label = f"{title} (архивная версия {rev})"
+            else:
+                title_label = title
+            yield key,fid,pos,values,title_label,stamp
+
+
 def register(app,tree,button,bar):
     db = app.db
     win = tk.Toplevel(app)
@@ -44,20 +69,10 @@ def register(app,tree,button,bar):
     sources = {}
     def refresh():
         table.delete(*table.get_children())
-        for data, in db.execute("select value from prefs where key like 'analysis:%'"):
-            for n,item in enumerate(json.loads(data)["items"]):
-                if item["kind"]!="Поручение":
-                    continue
-                row = db.execute("select file,a,title,stamp from segments join files f on file=f.id where segments.id=?",(item["id"],)).fetchone()
-                if not row:
-                    continue
-                key = f"task:{item['id']}:{n}:{item['quote']}"
-                defaults = [item["quote"],item["owner"],item["due"],"Проверить",""]
-                values = json.loads(app.pref(key,json.dumps(defaults)))
-                iid = table.insert("","end",values=(*values,row[2],
-                    datetime.fromtimestamp(row[3]/1e9).date().isoformat(),
-                    format_vtt_time(row[1]) if row[1] is not None else "—"))
-                sources[iid] = (key,row[0],row[1],values)
+        for key,fid,pos,values,title,stamp in records(db):
+            date = datetime.fromtimestamp(stamp/1e9).date().isoformat() if stamp else "—"
+            iid = table.insert("","end",values=(*values,title,date,format_vtt_time(pos) if pos is not None else "—"))
+            sources[iid] = (key,fid,pos,values)
     def edit():
         if not table.selection():
             return

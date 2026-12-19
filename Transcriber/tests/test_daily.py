@@ -106,3 +106,41 @@ def test_retry_diar_only(tmp_path,monkeypatch):
         diarization.commit(db,1,1,"d",diarization.LOCAL,[(0,.9,"SPEAKER_00")])
     assert catalog.current(db,1)==[(0,1,"SPEAKER_00","Правка")]
     db.close()
+
+
+def test_complete_analysis_and_review(tmp_path,monkeypatch):
+    import assistant as ai
+    from register import records
+    import json
+    db=catalog.connect(tmp_path/"ai")
+    with db:
+        db.execute("insert into files(id,title) values(1,'Демо')")
+        catalog.save(db,1,[(0,1,"","Задача"),(1,2,"","Факт")],"test",0)
+    monkeypatch.setattr(ai,"models",lambda:["demo"])
+    monkeypatch.setattr(ai,"extract",lambda model,task,sources:
+        [dict(kind="Поручение",id=1,quote="Задача",owner="",due="")] if 1 in sources else [])
+    result=ai.analyze(db,"demo","обзор",1)
+    assert result[1][-2:]==("Без классификации","Факт")
+    key=next(records(db))[0]
+    with db:
+        db.execute("insert into prefs values(?,?)",(key,json.dumps(["Важное","","","Готово",""])))
+    monkeypatch.setattr(ai,"extract",lambda *a:[])
+    ai.analyze(db,"demo","новый",1)
+    assert db.execute("select count(*) from analyses").fetchone()[0]==2
+    assert next(records(db))[3][3]=="Готово"
+    with db:
+        catalog.save(db,1,[(0,2,"","Изменённый текст")],"edit",1)
+    assert next(records(db))[2] is None
+    with pytest.raises(ValueError):
+        ai.verified(db,[{"id":1,"quote":"Задача"}],{1:{}})
+    db.close()
+
+
+def test_stale_query_and_phrase(tmp_path):
+    from lookup import lookup
+    db=catalog.connect(tmp_path/"search")
+    with db:
+        db.execute("insert into files(id,title) values(1,'Демо')")
+        catalog.save(db,1,[(1,2,"","Привет мир")],"fixture",0)
+    assert lookup(db,'"Привет мир"',False,"not-installed")[0][1]==1
+    db.close()

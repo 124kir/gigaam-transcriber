@@ -107,6 +107,10 @@ class Library(Reading,tk.Tk):
         self.bind("<Control-f>",lambda e:self.query.focus_set())
         self.morph = tk.BooleanVar(value=(worker.HOME/".engines"/"morph").is_dir())
         ttk.Checkbutton(find,text="Словоформы",variable=self.morph).pack(side="left")
+        from local_vectors import DEFAULT
+        self.embedding = tk.StringVar(value=self.pref("embedding","") or DEFAULT)
+        self.use_vectors = tk.BooleanVar(value=self.pref("hybrid","0")=="1")
+        ttk.Checkbutton(find,text="По смыслу",variable=self.use_vectors).pack(side="left")
         button(find,"Найти",self.search)
         button(find,"ИИ и поручения",self.ai_panel)
         self.find = find
@@ -216,7 +220,7 @@ class Library(Reading,tk.Tk):
             self.player.close()
         with self.db:
             self.db.executemany("insert or replace into prefs values(?,?)",
-                                [("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get()),("cpu",str(int(self.cpu.get())))])
+                                [("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get()),("cpu",str(int(self.cpu.get()))),("hybrid",str(int(self.use_vectors.get()))),("embedding",self.embedding.get())])
         self.db.close()
         if hasattr(self,"guard"):
             self.guard.close()
@@ -370,9 +374,11 @@ class Library(Reading,tk.Tk):
         ttk.Button(win,text="Обновить список",command=lambda:self.task(fetch)).pack()
         ttk.Label(win,text="Шаблон или собственный запрос к открытой записи").pack(anchor="w")
         ttk.Combobox(win,textvariable=template,values=ai.TEMPLATES).pack(fill="x")
-        embedding = tk.StringVar(value=self.pref("embedding",""))
-        ttk.Label(win,text="Для гибридного поиска укажите локальную embedding-модель. Пусто = только FTS5").pack()
-        ttk.Entry(win,textvariable=embedding).pack(fill="x")
+        from embedding_models import MODELS
+        embedding = self.embedding
+        ttk.Label(win,text="Модель поиска • ONNX или имя локальной модели Ollama").pack()
+        ttk.Combobox(win,textvariable=embedding,values=list(MODELS)).pack(fill="x")
+        ttk.Checkbutton(win,text="По смыслу + FTS5",variable=self.use_vectors).pack()
         def index():
             from semantic import build
             selected = embedding.get().strip()
@@ -387,7 +393,7 @@ class Library(Reading,tk.Tk):
             if not task.strip():
                 return
             name = model.get()
-            emb = embedding.get().strip()
+            emb = embedding.get().strip() if self.use_vectors.get() else ""
             morph = self.morph.get()
             with self.db:
                 self.db.executemany("insert or replace into prefs values(?,?)",[("embedding",emb),("ollama",name)])
@@ -409,6 +415,29 @@ class Library(Reading,tk.Tk):
         ttk.Entry(win,textvariable=question).pack(fill="x")
         ttk.Button(win,text="Найти ответы в репликах",command=lambda:ask(None)).pack()
         ttk.Button(win,text="Поручения архива",command=self.tasks).pack()
+        ttk.Button(win,text="История анализов",command=self.analysis_history).pack()
+
+    def analysis_history(self):
+        win = tk.Toplevel(self)
+        win.title("История анализов • UTC")
+        table = tree(win,{"Дата":160,"Запись":180,"Версия":65,"Модель":140,"Запрос":300})
+        for row in self.db.execute("""select h.id,h.created,coalesce(title,'Архив'),h.rev,
+                json_extract(payload,'$.model'),json_extract(payload,'$.task')
+                from analyses h left join files f on h.file=f.id order by h.id desc"""):
+            table.insert("","end",iid=str(row[0]),values=tuple(v or "—" for v in row[1:]))
+        detail = tk.Text(win,height=10,wrap="word")
+        detail.pack(fill="both",expand=True)
+        def select(event):
+            if not table.selection():
+                return
+            data = json.loads(self.db.execute("select payload from analyses where id=?",table.selection()).fetchone()[0])
+            detail.configure(state="normal")
+            detail.delete("1.0","end")
+            detail.insert("end",data.get("summary",""))
+            for r in data["items"]:
+                detail.insert("end",f"{stamp(r.get('a'))}   {r['kind']}   {r['quote']}\n")
+            detail.configure(state="disabled")
+        table.bind("<<TreeviewSelect>>",select)
 
     def tasks(self):
         from register import register
@@ -418,9 +447,23 @@ class Library(Reading,tk.Tk):
         from lookup import lookup
         query = self.query.get().strip()
         morph = self.morph.get()
+        emb = self.embedding.get().strip() if self.use_vectors.get() else ""
         if query:
             def work(db):
-                results = lookup(db,query,morph)
+                if emb and not query.startswith('"'):
+                    from semantic import build
+                    try:
+                        build(db,emb,self.stop)
+                        results = lookup(db,query,morph,emb,30)
+                    except (ValueError,RuntimeError,OSError,ImportError) as exc:
+                        reason = str(exc)
+                        results = lookup(db,query,morph)
+                        def fallback():
+                            self.status.set("Поиск по словам • "+reason)
+                            self.results(results)
+                        return fallback
+                else:
+                    results = lookup(db,query,morph)
                 return lambda:self.results(results)
             self.task(work)
 

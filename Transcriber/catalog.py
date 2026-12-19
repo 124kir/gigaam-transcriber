@@ -102,6 +102,9 @@ def search(db, query, limit=200, morph=False, any_word=False):
     from lookup import expression
     query = query.casefold().replace("ё","е")
     tokens = re.findall(r"\w+", query)
+    if any_word and not query.startswith('"'):
+        ignored = set("кто кому как когда чем что какие какая какой где почему зачем при или нужно можно было они были будет это нам нам надо".split())
+        tokens = [t for t in tokens if len(t)>2 and t not in ignored or t.isdigit()] or tokens
     if not tokens:
         return []
     match = '"'+' '.join(tokens)+'"' if query.startswith('"') else expression(tokens,morph,any_word)

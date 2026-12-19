@@ -19,4 +19,20 @@ with tempfile.TemporaryDirectory() as tmp:
     app.show(1)
     app.update()
     assert len(app.items)==2
-    app.close()
+    import time
+    try:
+        hit = cat.search(app.db,"отчёт")[0]
+        app.go(hit["file"],hit["a"])
+        for _ in range(25):
+            app.update()
+            time.sleep(.08)
+        print(app.status.get(),app.player.position,app.player.duration,app.focused)
+        assert 7<=app.player.position<10 and app.focused==1
+        app.control("pause")
+        app.speed.set("1.5")
+        app.update()
+        from PIL import ImageGrab
+        x,y = app.winfo_rootx(),app.winfo_rooty()
+        ImageGrab.grab((x,y,x+app.winfo_width(),y+app.winfo_height()),all_screens=True).save(".archive/smoke.png")
+    finally:
+        app.close()

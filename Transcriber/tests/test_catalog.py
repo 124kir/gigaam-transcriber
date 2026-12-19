@@ -81,3 +81,11 @@ def test_queue(tmp_path,db):
     assert db.execute("select state from jobs").fetchone()[0]=="interrupted"
     result = SimpleNamespace(segments=[SimpleNamespace(text="да",start=1,end=2)])
     assert timed({"e2e":result}) == "[1.000-2.000s] да"
+
+
+def test_sync():
+    from player import active
+    items=[(None,None,"","a"),(0,1,"","b"),(1,2,"","c")]
+    assert active(items,0)==1
+    assert active(items,1)==2
+    assert active(items,2) is None

@@ -43,7 +43,9 @@ def stamp(value):
     return "без метки" if value is None else format_vtt_time(value)
 
 
-class Library(tk.Tk):
+from reading import Reading
+
+class Library(Reading,tk.Tk):
     def __init__(self, path):
         super().__init__()
         self.title("Аудиоархив   /   GigaAM")
@@ -57,7 +59,7 @@ class Library(tk.Tk):
         self.busy = False
         self.fid = None
         self.geometry(self.pref("geometry","1190x680"))
-        self.minsize(890,510)
+        self.minsize(1010,570)
         style = ttk.Style(self)
         style.theme_use("clam")
         style.configure("Treeview",rowheight=29,font=("Segoe UI",10))
@@ -109,6 +111,7 @@ class Library(tk.Tk):
         self.text.pack(fill="both",expand=True)
         self.summary = tk.Text(self.tabs,width=40,height=8,wrap="word",state="disabled")
         self.tabs.add(self.summary,text="Сводка")
+        self.setup_reader(bar,button)
         self.refresh()
         self.protocol("WM_DELETE_WINDOW",self.close)
         threading.Thread(target=worker.run,args=(path,self.stop,self.paused,self.events),daemon=True).start()
@@ -123,6 +126,9 @@ class Library(tk.Tk):
 
     def close(self):
         self.stop.set()
+        self.remember()
+        if self.player:
+            self.player.close()
         with self.db:
             self.db.executemany("insert or replace into prefs values(?,?)",
                                 [("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get())])
@@ -272,16 +278,23 @@ class Library(tk.Tk):
             self.show(int(self.files.selection()[0]))
 
     def show(self,fid):
+        switched = self.fid != fid
+        if switched:
+            self.remember()
         self.fid = fid
         self.record = self.db.execute("select * from files where id=?",(fid,)).fetchone()
         self.title_label.configure(text=self.record["title"])
+        if not self.busy:
+            self.status.set(self.record["path"])
         self.items = cat.current(self.db,fid)
-        for widget,value in ((self.summary,self.record["summary"] or "Сводка отсутствует"),
-                             (self.text,"\n\n".join(f"{stamp(a)}   {s}\n{t}" for a,b,s,t in self.items) or "Текст отсутствует")):
-            widget.configure(state="normal")
-            widget.delete("1.0","end")
-            widget.insert("end",value)
-            widget.configure(state="disabled")
+        self.selected_row = 0
+        self.summary.configure(state="normal")
+        self.summary.delete("1.0","end")
+        self.summary.insert("end",self.record["summary"] or "Сводка отсутствует")
+        self.summary.configure(state="disabled")
+        self.render()
+        if switched:
+            self.open_media()
 
     def locate(self):
         if self.fid:

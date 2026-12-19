@@ -5,7 +5,9 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
+import threading
+
+RESOURCE = threading.Lock()
 
 from catalog import connect, save
 
@@ -21,6 +23,8 @@ def recognize(path, model, output):
         if not ENGINE.is_dir():
             raise RuntimeError("Установите обновление GigaAM")
         sys.path.insert(0,str(ENGINE))
+        import gigaam
+        gigaam._CACHE_DIR = str(ENGINE.parent/"weights")
     import main
     from exports import rows
     main.SELECTED_GIGAAM_MODEL = model
@@ -87,8 +91,9 @@ def run(database,stop,paused,events):
     db = connect(database)
     try:
         while not stop.wait(.4):
-            if not paused.is_set() and process(db,stop):
-                events.put(("changed",None))
+            with RESOURCE:
+                if not stop.is_set() and not paused.is_set() and process(db,stop):
+                    events.put(("changed",None))
     finally:
         db.close()
 

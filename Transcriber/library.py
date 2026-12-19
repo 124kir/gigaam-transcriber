@@ -92,6 +92,7 @@ class Library(Reading,tk.Tk):
         self.morph = tk.BooleanVar(value=(worker.HOME/".engines"/"morph").is_dir())
         ttk.Checkbutton(find,text="Словоформы",variable=self.morph).pack(side="left")
         button(find,"Найти",self.search)
+        button(find,"ИИ и поручения",self.ai_panel)
         self.find = find
         self.status = tk.StringVar(value="Добавьте папку с записями")
         ttk.Label(self,textvariable=self.status).pack(side="bottom",fill="x",pady=6)
@@ -219,6 +220,73 @@ class Library(Reading,tk.Tk):
             for root in db.execute("select * from roots").fetchall():
                 cat.scan(db,*root)
         self.task(work)
+
+    def ai_panel(self):
+        import assistant as ai
+        win = tk.Toplevel(self)
+        win.title("Локальная Ollama • проверяйте классификацию по цитатам")
+        model = tk.StringVar(value=self.pref("ollama","qwen2.5:14b"))
+        template = tk.StringVar(value="Совещание")
+        question = tk.StringVar(value=self.query.get())
+        ttk.Label(win,text="Модель Ollama").pack(anchor="w")
+        choice = ttk.Combobox(win,textvariable=model,width=55)
+        choice.pack(fill="x")
+        def fetch(db):
+            names = ai.models()
+            return lambda:choice.configure(values=names) if win.winfo_exists() else None
+        ttk.Button(win,text="Обновить список",command=lambda:self.task(fetch)).pack()
+        ttk.Label(win,text="Шаблон или собственный запрос к открытой записи").pack(anchor="w")
+        ttk.Combobox(win,textvariable=template,values=ai.TEMPLATES).pack(fill="x")
+        embedding = tk.StringVar(value=self.pref("embedding",""))
+        ttk.Label(win,text="Для гибридного поиска укажите локальную embedding-модель. Пусто = только FTS5").pack()
+        ttk.Entry(win,textvariable=embedding).pack(fill="x")
+        def index():
+            from semantic import build
+            selected = embedding.get().strip()
+            def compute(db):
+                with worker.RESOURCE:
+                    return build(db,selected)
+            if selected:
+                self.task(compute)
+        ttk.Button(win,text="Дополнить смысловой индекс",command=index).pack()
+        def ask(file):
+            task = template.get() if file else question.get()
+            if not task.strip():
+                return
+            name = model.get()
+            emb = embedding.get().strip()
+            morph = self.morph.get()
+            with self.db:
+                self.db.executemany("insert or replace into prefs values(?,?)",[("embedding",emb),("ollama",name)])
+            def work(db):
+                with worker.RESOURCE:
+                    result = ai.analyze(db,name,task,file,morph,emb)
+                def present():
+                    if file and self.fid==file:
+                        self.show(file)
+                    self.results(result)
+                return present
+            if self.busy:
+                return messagebox.showinfo("Операция","Дождитесь окончания операции")
+            win.destroy()
+            self.task(work)
+        ttk.Button(win,text="Сводка с цитатами",command=lambda:ask(self.fid),
+                   state="normal" if self.fid else "disabled").pack()
+        ttk.Label(win,text="Вопрос по архиву • поиск по словам вопроса").pack(anchor="w")
+        ttk.Entry(win,textvariable=question).pack(fill="x")
+        ttk.Button(win,text="Найти ответы в репликах",command=lambda:ask(None)).pack()
+        ttk.Button(win,text="Поручения архива",command=self.tasks).pack()
+
+    def tasks(self):
+        hits = []
+        for data, in self.db.execute("select value from prefs where key like 'analysis:%'"):
+            for item in json.loads(data)["items"]:
+                if item["kind"]!="Поручение":
+                    continue
+                row = self.db.execute("select file,a,title from segments join files f on file=f.id where segments.id=?",(item["id"],)).fetchone()
+                if row:
+                    hits.append((*row,item["owner"]+" "+item["due"],item["quote"]))
+        self.results(hits)
 
     def search(self):
         from lookup import lookup

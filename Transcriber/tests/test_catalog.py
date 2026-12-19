@@ -102,3 +102,29 @@ def test_lookup(tmp_path,db):
     assert lookup(db,"метка",False)[0][1]==2
     assert not lookup(db,"нет",False)
     assert c.search(db,"Нина сроки")
+
+
+def test_reject_invented():
+    from assistant import validate
+    item=dict(id=1,kind="Поручение",owner="Пётр",due="май",quote="сдать отчёт")
+    assert validate({"items":[item]},{1:"Нужно сдать отчёт"})[0]["owner"]==""
+    for sources in ({2:"сдать отчёт"},{1:"другое"}):
+        with pytest.raises(ValueError):
+            validate({"items":[item]},sources)
+
+
+def test_vectors_removed_on_edit(tmp_path,db,monkeypatch):
+    import semantic
+    from array import array
+    monkeypatch.setattr(semantic,"encoder",lambda n:n)
+    monkeypatch.setattr(semantic,"embed",lambda n,ts:[array("f",[1,0]).tobytes() for t in ts])
+    (tmp_path/"a.mp3").write_bytes(b"abc")
+    c.scan(db,tmp_path)
+    with db:
+        c.save(db,1,[(1,2,"","Первый")],"test",0)
+    semantic.build(db,"demo")
+    semantic.build(db,"demo")
+    assert db.execute("select count(*) from vectors").fetchone()[0]==1
+    with db:
+        c.save(db,1,[(1,2,"","Второй")],"edit",1)
+    assert db.execute("select count(*) from vectors").fetchone()[0]==0

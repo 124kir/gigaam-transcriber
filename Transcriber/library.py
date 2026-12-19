@@ -199,6 +199,9 @@ class Library(Reading,tk.Tk):
         self.after(250,self.poll)
         while not self.events.empty():
             kind,data = self.events.get()
+            if kind=="started":
+                self.refresh()
+                continue
             if kind!="changed":
                 self.busy = False
             if kind=="error":

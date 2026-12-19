@@ -76,7 +76,7 @@ def recover(db):
         db.execute("update jobs set state='interrupted' where state='running'")
 
 
-def process(db,stop):
+def process(db,stop,events=None):
     job = db.execute("""select j.id,j.file,j.model,f.path,f.rev,f.size,f.stamp
         from jobs j join files f on f.id=j.file where j.state='queued' order by j.id limit 1""").fetchone()
     if not job:
@@ -85,6 +85,9 @@ def process(db,stop):
     with db:
         if not db.execute("update jobs set state='running' where id=? and state='queued'",(jid,)).rowcount:
             return False
+
+    if events is not None:
+        events.put(("started",None))
 
     def check_file():
         st = Path(path).stat()
@@ -123,7 +126,7 @@ def run(database,stop,paused,events):
     try:
         while not stop.wait(.4):
             with RESOURCE:
-                if not stop.is_set() and not paused.is_set() and process(db,stop):
+                if not stop.is_set() and not paused.is_set() and process(db,stop,events):
                     events.put(("changed",None))
     finally:
         db.close()

@@ -20,6 +20,8 @@ def api(endpoint,payload=None):
         connection.request("POST" if payload else "GET","/api/"+endpoint,
                            json.dumps(payload).encode() if payload else None,{"Content-Type":"application/json"})
         response = connection.getresponse()
+        if endpoint=="embed" and response.status==501:
+            raise ValueError("У этой модели нет поддержки embeddings. Укажите embedding-модель или очистите поле для обычного поиска.")
         if response.status!=200:
             raise ValueError(f"Ollama: HTTP {response.status}")
         return json.loads(response.read())

@@ -188,3 +188,14 @@ def test_exclusion_and_offline(tmp_path,db):
     with pytest.raises(OSError):
         c.scan(db,root)
     assert db.execute("select state from files").fetchone()[0]=="Недоступен"
+
+
+def test_model_without_embed(monkeypatch):
+    import assistant
+    from unittest.mock import Mock
+    connection=Mock()
+    connection.getresponse.return_value.status=501
+    monkeypatch.setattr(assistant.http.client,"HTTPConnection",lambda *a,**kw:connection)
+    with pytest.raises(ValueError,match="embedding"):
+        assistant.api("embed",{"model":"test"})
+    connection.close.assert_called_once()

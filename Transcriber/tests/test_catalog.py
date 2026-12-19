@@ -68,3 +68,16 @@ def test_duplicates(tmp_path,db):
         (tmp_path/name).write_bytes(b"abc")
     c.scan(db,tmp_path)
     assert db.execute("select count(distinct digest),count(*) from files").fetchone()[:]==(1,2)
+
+
+def test_queue(tmp_path,db):
+    import worker
+    (tmp_path/"a.mp3").write_bytes(b"abc")
+    c.scan(db,tmp_path)
+    worker.enqueue(db,[1,1],"v4_ctc")
+    assert db.execute("select count(*) from jobs").fetchone()[0]==1
+    db.execute("update jobs set state='running'")
+    worker.recover(db)
+    assert db.execute("select state from jobs").fetchone()[0]=="interrupted"
+    result = SimpleNamespace(segments=[SimpleNamespace(text="да",start=1,end=2)])
+    assert timed({"e2e":result}) == "[1.000-2.000s] да"

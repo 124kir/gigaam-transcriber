@@ -1,0 +1,330 @@
+"""Local audio archive. No model imports on startup."""
+import json
+import os
+import queue
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, simpledialog
+from pathlib import Path
+
+import catalog as cat
+import worker
+from exports import format_vtt_time, export_json, export_srt, export_vtt, export_docx
+
+
+def button(parent, text, action):
+    widget = ttk.Button(parent,text=text,command=action)
+    widget.pack(side="left",padx=3,pady=4)
+    return widget
+
+
+def bar(parent):
+    frame = ttk.Frame(parent)
+    frame.pack(fill="x")
+    return frame
+
+
+def tree(parent, headers):
+    frame = ttk.Frame(parent)
+    frame.pack(fill="both",expand=True)
+    view = ttk.Treeview(frame,columns=list(headers),show="headings")
+    scroll = ttk.Scrollbar(frame,command=view.yview)
+    view.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right",fill="y")
+    view.pack(fill="both",expand=True)
+    for name,width in headers.items():
+        view.heading(name,text=name)
+        view.column(name,width=width,minwidth=40)
+    return view
+
+
+def stamp(value):
+    return "без метки" if value is None else format_vtt_time(value)
+
+
+class Library(tk.Tk):
+    def __init__(self, path):
+        super().__init__()
+        self.title("Аудиоархив   /   GigaAM")
+        self.path = path
+        path.parent.mkdir(parents=True,exist_ok=True)
+        self.db = cat.connect(path)
+        worker.recover(self.db)
+        self.events = queue.Queue()
+        self.stop = threading.Event()
+        self.paused = threading.Event()
+        self.busy = False
+        self.fid = None
+        self.geometry(self.pref("geometry","1190x680"))
+        self.minsize(890,510)
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("Treeview",rowheight=29,font=("Segoe UI",10))
+        style.configure("Treeview.Heading",font=("Segoe UI",10,"bold"))
+        style.map("Treeview",background=[("selected","#175c91")])
+        self.configure(padx=10,pady=8)
+        nav = bar(self)
+        ttk.Label(nav,text="Аудиоархив",font=("Segoe UI",16,"bold")).pack(side="left",padx=8)
+        button(nav,"+ Папка",self.add)
+        button(nav,"Сканировать",self.scan)
+        button(nav,"Папки",self.roots)
+        button(nav,"Очередь",self.jobs)
+        button(nav,"Копия базы",self.backup)
+        self.model = tk.StringVar(value=self.pref("model","v2_rnnt"))
+        ttk.Combobox(nav,textvariable=self.model,values=worker.MODELS,state="readonly",width=15).pack(side="left",padx=6)
+        button(nav,"Обновить GigaAM",self.update_engine)
+        self.status = tk.StringVar(value="Добавьте папку с записями")
+        ttk.Label(self,textvariable=self.status).pack(side="bottom",fill="x",pady=6)
+        pane = ttk.Panedwindow(self,orient="horizontal")
+        pane.pack(fill="both",expand=True)
+        left = ttk.Frame(pane)
+        self.right = ttk.Frame(pane)
+        pane.add(left,weight=2)
+        pane.add(self.right,weight=3)
+        filters = bar(left)
+        self.filter = tk.StringVar(value=self.pref("filter",""))
+        ttk.Entry(filters,textvariable=self.filter,width=19).pack(side="left",fill="x",expand=True)
+        self.filter.trace_add("write",lambda *_: self.refresh())
+        button(filters,"Выбранные",self.selected)
+        button(filters,"Все новые",self.new)
+        self.stats = ttk.Label(left)
+        self.stats.pack(fill="x",pady=5)
+        self.files = tree(left,{"Запись":215,"Состояние":125,"МБ":55})
+        self.files.bind("<<TreeviewSelect>>",self.choose)
+        self.sort = "title"
+        for label,key in zip(("Запись","Состояние","МБ"),("title","state","size")):
+            self.files.heading(label,command=lambda k=key:self.order(k))
+        self.title_label = ttk.Label(self.right,text="Выберите запись",font=("Segoe UI",13,"bold"),width=32)
+        self.title_label.pack(fill="x",padx=6,pady=5)
+        self.tools = bar(self.right)
+        button(self.tools,"Свойства",self.metadata)
+        button(self.tools,"В проводнике",self.locate)
+        button(self.tools,"Экспорт",self.export)
+        self.tabs = ttk.Notebook(self.right)
+        self.tabs.pack(expand=True,fill="both")
+        self.lines = ttk.Frame(self.tabs)
+        self.tabs.add(self.lines,text="Расшифровка")
+        self.text = tk.Text(self.lines,wrap="word",width=45,height=10,font=("Segoe UI",11),padx=12,pady=8)
+        self.text.pack(fill="both",expand=True)
+        self.summary = tk.Text(self.tabs,width=40,height=8,wrap="word",state="disabled")
+        self.tabs.add(self.summary,text="Сводка")
+        self.refresh()
+        self.protocol("WM_DELETE_WINDOW",self.close)
+        threading.Thread(target=worker.run,args=(path,self.stop,self.paused,self.events),daemon=True).start()
+        self.after(250,self.poll)
+
+    def report_callback_exception(self,kind,value,tb):
+        messagebox.showerror("Аудиоархив",str(value),parent=self)
+
+    def pref(self,key,default):
+        row = self.db.execute("select value from prefs where key=?",(key,)).fetchone()
+        return row[0] if row else default
+
+    def close(self):
+        self.stop.set()
+        with self.db:
+            self.db.executemany("insert or replace into prefs values(?,?)",
+                                [("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get())])
+        self.db.close()
+        self.destroy()
+
+    def task(self,action):
+        if self.busy:
+            self.status.set("Дождитесь окончания операции")
+            return
+        self.busy = True
+        self.status.set("Выполняется…")
+        def background():
+            db = cat.connect(self.path)
+            try:
+                self.events.put(("result",action(db)))
+            except Exception as exc:
+                self.events.put(("error",str(exc)))
+            finally:
+                db.close()
+        threading.Thread(target=background,daemon=True).start()
+
+    def poll(self):
+        while not self.events.empty():
+            kind,data = self.events.get()
+            if kind!="changed":
+                self.busy = False
+            if kind=="error":
+                self.status.set(data)
+            elif callable(data):
+                data()
+                self.status.set("Готово")
+            else:
+                self.status.set(data or "Готово")
+                self.refresh()
+                if self.fid:
+                    self.show(self.fid)
+        self.after(250,self.poll)
+
+    def add(self):
+        path = filedialog.askdirectory()
+        if path:
+            with self.db:
+                self.db.execute("insert or ignore into roots values(?,1,'')",(str(Path(path)),))
+            self.scan()
+
+    def roots(self):
+        win = tk.Toplevel(self)
+        win.title("Наблюдаемые папки")
+        for path,deep,exclude in self.db.execute("select * from roots"):
+            line = bar(win)
+            ttk.Label(line,text=path).pack(side="left")
+            recursive = tk.IntVar(value=deep)
+            ttk.Checkbutton(line,text="Вложенные",variable=recursive).pack(side="left")
+            omit = tk.StringVar(value=exclude)
+            ttk.Entry(line,textvariable=omit).pack(side="left")
+            def apply(p=path,r=recursive,e=omit,remove=False):
+                with self.db:
+                    if remove:
+                        self.db.execute("delete from roots where path=?",(p,))
+                    else:
+                        self.db.execute("update roots set deep=?,exclude=? where path=?",(r.get(),e.get(),p))
+                win.destroy()
+            button(line,"Сохранить",apply)
+            button(line,"Не наблюдать",lambda fn=apply:fn(remove=True))
+        ttk.Label(win,text="Исключения вводите через ;  •  Удаление из наблюдения сохраняет записи").pack()
+
+    def scan(self):
+        def work(db):
+            for root in db.execute("select * from roots").fetchall():
+                cat.scan(db,*root)
+        self.task(work)
+
+    def backup(self):
+        name = filedialog.asksaveasfilename(defaultextension=".db")
+        if name:
+            self.task(lambda db: cat.backup(db,name))
+
+    def update_engine(self):
+        if worker.ENGINE.is_dir():
+            messagebox.showinfo("GigaAM","Движок v3/v4 установлен. Выберите модель в списке.")
+        elif messagebox.askyesno("GigaAM","Загрузить код GigaAM и ONNX из GitHub и PyPI в отдельную папку?"):
+            def install(db):
+                subprocess.run(["powershell.exe","-NoProfile","-File",str(worker.HOME/"update_gigaam.ps1")],
+                               creationflags=subprocess.CREATE_NO_WINDOW,check=True)
+                return "Движок v3/v4 установлен"
+            self.task(install)
+
+    def order(self,key):
+        self.sort = key+" desc" if self.sort==key else key
+        self.refresh()
+
+    def refresh(self):
+        self.files.delete(*self.files.get_children())
+        data = self.db.execute("""select f.*,coalesce(j.state,f.state) as status,
+            count(*) over(partition by digest) as copies from files f left join jobs j
+            on j.id=(select max(id) from jobs where file=f.id) and j.state!='done' order by f."""+self.sort).fetchall()
+        self.stats.configure(text=f"Всего {len(data)}    С текстом {sum(bool(r['rev']) for r in data)}    Новых {sum(r['status']=='Новая' for r in data)}")
+        for r in data:
+            state = {"queued":"В очереди","running":"Обработка","error":"Ошибка",
+                     "interrupted":"Прервано","cancelled":"Отменено"}.get(r["status"],r["status"])
+            title = ("★ " if r["star"] else "")+r["title"]+(" · дубль" if r["copies"]>1 else "")
+            if self.filter.get().casefold() in " ".join((title,state,r["tags"],r["path"])).casefold():
+                self.files.insert("","end",iid=str(r["id"]),values=(title,state,round(r["size"]/1048576,1)))
+
+    def selected(self):
+        ids = list(self.files.selection())
+        if ids:
+            self.queue_files(ids)
+
+    def new(self):
+        self.queue_files([r[0] for r in self.db.execute("select id from files where rev=0 and state='Новая'")])
+
+    def queue_files(self,ids):
+        model = self.model.get()
+        if model.startswith(("v3","v4")) and not worker.ENGINE.exists():
+            return self.update_engine()
+        if ids and messagebox.askyesno("Обработка",f"{model} · записей {len(ids)}. При первом запуске могут загружаться крупные веса. Предыдущий текст останется в истории. Продолжить?"):
+            worker.enqueue(self.db,ids,model)
+            self.refresh()
+
+    def jobs(self):
+        win = tk.Toplevel(self)
+        win.title("Очередь и история")
+        line = bar(win)
+        table = tree(win,{"Запись":200,"Модель":110,"Статус":100,"Ошибка":360})
+        def reload():
+            if win.winfo_exists():
+                sel = table.selection()
+                table.delete(*table.get_children())
+                for r in self.db.execute("select j.id,title,model,j.state,error from jobs j join files on file=files.id order by j.id desc"):
+                    table.insert("","end",iid=str(r[0]),values=(*r[1:4],r[4] or ""))
+                table.selection_set(sel)
+                win.after(1200,reload)
+        def cancel():
+            with self.db:
+                self.db.executemany("update jobs set state='cancelled' where id=? and state in ('queued','running')",[(i,) for i in table.selection()])
+            self.refresh()
+        button(line,"Пауза после текущей",self.paused.set)
+        button(line,"Продолжить",self.paused.clear)
+        button(line,"Отменить",cancel)
+        button(line,"Повторить",lambda:self.queue_files([self.db.execute("select file from jobs where id=?",(i,)).fetchone()[0] for i in table.selection()]))
+        reload()
+
+    def choose(self,event):
+        if self.files.selection():
+            self.show(int(self.files.selection()[0]))
+
+    def show(self,fid):
+        self.fid = fid
+        self.record = self.db.execute("select * from files where id=?",(fid,)).fetchone()
+        self.title_label.configure(text=self.record["title"])
+        self.items = cat.current(self.db,fid)
+        for widget,value in ((self.summary,self.record["summary"] or "Сводка отсутствует"),
+                             (self.text,"\n\n".join(f"{stamp(a)}   {s}\n{t}" for a,b,s,t in self.items) or "Текст отсутствует")):
+            widget.configure(state="normal")
+            widget.delete("1.0","end")
+            widget.insert("end",value)
+            widget.configure(state="disabled")
+
+    def locate(self):
+        if self.fid:
+            subprocess.Popen(["explorer.exe","/select,",self.record["path"]])
+
+    def metadata(self):
+        if not self.fid:
+            return
+        win = tk.Toplevel(self)
+        win.title("Свойства")
+        win.grab_set()
+        ttk.Label(win,text=self.record["path"],wraplength=550).pack()
+        fields = {}
+        for key,label in (("title","Название"),("tags","Теги"),("notes","Заметки")):
+            ttk.Label(win,text=label).pack()
+            fields[key] = tk.StringVar(value=self.record[key])
+            ttk.Entry(win,textvariable=fields[key],width=65).pack()
+        star = tk.IntVar(value=self.record["star"])
+        ttk.Checkbutton(win,text="Избранное",variable=star).pack()
+        def apply():
+            with self.db:
+                self.db.execute("update files set title=?,tags=?,notes=?,star=? where id=?",
+                                (*[v.get() for v in fields.values()],star.get(),self.fid))
+            win.destroy()
+            self.refresh()
+            self.show(self.fid)
+        button(win,"Сохранить",apply)
+
+    def export(self):
+        if not self.fid or not self.items:
+            return
+        name = filedialog.asksaveasfilename(defaultextension=".txt",filetypes=[(x,"*."+x) for x in ("txt","md","json","srt","vtt","docx")])
+        if not name:
+            return
+        text = "\n".join(((s+" " if s else "")+(f"[{a}-{b}s] " if a is not None else "")+t) for a,b,s,t in self.items)
+        ext = Path(name).suffix.lower()
+        fn = {".json":export_json,".srt":export_srt,".vtt":export_vtt,".docx":export_docx}.get(ext)
+        if fn:
+            if not fn(text,name):
+                raise ValueError("Экспорт не выполнен. Для субтитров нужны метки каждой реплики.")
+        else:
+            Path(name).write_text(text,encoding="utf8")
+
+
+if __name__=="__main__":
+    Library(worker.HOME/".archive"/"library.db").mainloop()

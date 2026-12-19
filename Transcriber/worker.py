@@ -1,0 +1,104 @@
+"""One ASR process at a time. Never load a model in the library process."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+from catalog import connect, save
+
+HOME = Path(__file__).resolve().parent
+ENGINE = HOME/".engines"/"323ca6982c2238f9a7dd728e769dce09e1bcb908"
+MODELS = ("v2_rnnt","v2_ctc","v3_rnnt","v3_ctc","v3_e2e_rnnt","v3_e2e_ctc","v4_rnnt","v4_ctc")
+
+
+def recognize(path, model, output):
+    if model not in MODELS:
+        raise ValueError("Неизвестная модель")
+    if not model.startswith("v2"):
+        if not ENGINE.is_dir():
+            raise RuntimeError("Установите обновление GigaAM")
+        sys.path.insert(0,str(ENGINE))
+    import main
+    from exports import rows
+    main.SELECTED_GIGAAM_MODEL = model
+    text = main.run_gigaam_simple(path,output+".log",os.getenv("HF_TOKEN",""))
+    Path(output).write_text(json.dumps(list(rows(text)),ensure_ascii=False),encoding="utf8")
+
+
+def enqueue(db, ids, model):
+    if model not in MODELS:
+        raise ValueError("Неизвестная модель")
+    with db:
+        db.executemany("insert or ignore into jobs(file,model,state) values(?,?,'queued')",
+                       [(fid,model) for fid in ids])
+
+
+def recover(db):
+    with db:
+        db.execute("update jobs set state='interrupted' where state='running'")
+
+
+def process(db,stop):
+    job = db.execute("""select j.id,j.file,j.model,f.path,f.rev,f.size,f.stamp
+        from jobs j join files f on f.id=j.file where j.state='queued' order by j.id limit 1""").fetchone()
+    if not job:
+        return False
+    jid,fid,model,path,rev,size,stamp = job
+    with db:
+        if not db.execute("update jobs set state='running' where id=? and state='queued'",(jid,)).rowcount:
+            return False
+
+    def check_file():
+        st = Path(path).stat()
+        if (st.st_size,st.st_mtime_ns)!=(size,stamp) or not size:
+            raise ValueError("Файл изменился или пуст. Повторите сканирование")
+
+    try:
+        check_file()
+        with tempfile.TemporaryDirectory(dir=HOME/".archive") as tmp:
+            out = Path(tmp)/"result.json"
+            with subprocess.Popen([sys.executable,__file__,path,model,str(out)],
+                                  cwd=tmp,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
+                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as child:
+                while child.poll() is None:
+                    if stop.wait(.25) or db.execute("select state from jobs where id=?",(jid,)).fetchone()[0]!="running":
+                        child.terminate()
+                        raise InterruptedError("Остановлено")
+                if child.returncode:
+                    raise RuntimeError(out.with_suffix(".error").read_text(encoding="utf8")
+                                       if out.with_suffix(".error").exists() else "Сбой процесса GigaAM")
+            result = json.loads(out.read_text(encoding="utf8"))
+        check_file()
+        with db:
+            if not db.execute("update jobs set state='done' where id=? and state='running'",(jid,)).rowcount:
+                return True
+            save(db,fid,result,model,rev)
+    except Exception as exc:
+        with db:
+            db.execute("update jobs set state=?,error=? where id=? and state='running'",
+                       ("interrupted" if stop.is_set() else "error",str(exc),jid))
+    return True
+
+
+def run(database,stop,paused,events):
+    db = connect(database)
+    try:
+        while not stop.wait(.4):
+            if not paused.is_set() and process(db,stop):
+                events.put(("changed",None))
+    finally:
+        db.close()
+
+
+if __name__=="__main__":
+    try:
+        recognize(*sys.argv[1:])
+    except Exception as exc:
+        msg = type(exc).__name__ + ". Проверьте модель, память и доступ к весам."
+        if "HF_TOKEN" in str(exc):
+            msg = "Для v2 требуется HF_TOKEN и доступ к pyannote"
+        Path(sys.argv[-1]).with_suffix(".error").write_text(msg,encoding="utf8")
+        sys.exit(1)

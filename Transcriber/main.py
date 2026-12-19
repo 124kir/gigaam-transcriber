@@ -175,6 +175,9 @@ def audio_load(path):
 
 
 def longform_rows(result):
+    if isinstance(result, dict):
+        result = next((result[k] for k in ("e2e", "rnnt", "ctc") if k in result),
+                      next(iter(result.values()), []))
     for item in getattr(result, "segments", result):
         if isinstance(item, dict):
             yield (*item["boundaries"], item["transcription"])

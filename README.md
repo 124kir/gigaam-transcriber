@@ -1,12 +1,17 @@
 # Transcribes_ALL
 
-| Папка | Назначение | Статус |
-|---|---|---|
-| `Transcriber/` | GigaAM-v3 + pyannote (диаризация) + Ollama (саммари), экспорт SRT/VTT/JSON/DOCX | **Основной.** Запуск: `start.bat` |
-| `Whisper_No_X_Ollama/` | Обычный Whisper + Ollama, без диаризации | Запасной, простой |
-| `Whisper/` | WhisperX + диаризация | Заброшен (конфликты torch/pyannote); `start.bat` указывает на старый путь `O:\AI\Whisper` |
-| `_archive/` | Старые промежуточные версии скриптов | Только для истории |
+Локальный аудиоархив GigaAM для Windows. Из корня проекта в PowerShell
+запустите `.\Transcriber\library.bat`. Для прежнего режима с диаризацией
+остаётся `.\Transcriber\start.bat`. В нём есть пункт открытия аудиоархива.
 
-Заметки: HF-токен читается из переменной окружения `HF_TOKEN` (не из конфига). `gigaam_config.json` содержит пути к записям и исключён из git.
+![Аудиоархив](Transcriber/docs/archive.png)
 
-Структура `Transcriber/`: `main.py` (модели, пайплайн, GUI), `app_config.py` (настройки), `exports.py` (SRT/VTT/JSON/DOCX), `ollama_utils.py` (список моделей Ollama).
+- [Работа с библиотекой](USER_GUIDE.md) и [импорт](MIGRATION_GUIDE.md)
+- [Установка базового окружения](Transcriber/README.md) и [проверки](DEVELOPMENT.md)
+- [Архитектура](ARCHITECTURE.md), [отчёт и ограничения](MODERNIZATION_REPORT.md),
+  [оставшиеся этапы](IMPLEMENTATION_PLAN.md)
+
+Для плеера установите VLC 3 x64. Для обновления движка используйте «Обновить GigaAM»
+или `.\Transcriber\update_gigaam.ps1`. При первом распознавании выбранной моделью
+может потребоваться интернет. Веса, базы и конфигурация не входят в Git.
+Прежние реализации Whisper перенесены пользователем в архив.

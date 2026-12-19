@@ -32,7 +32,8 @@ with tempfile.TemporaryDirectory() as tmp:
         app.speed.set("1.5")
         app.update()
         from PIL import ImageGrab
-        x,y = app.winfo_rootx(),app.winfo_rooty()
-        ImageGrab.grab((x,y,x+app.winfo_width(),y+app.winfo_height()),all_screens=True).save(".archive/smoke.png")
+        app.status.set("Проверка воспроизведения • локальная запись")
+        app.update()
+        ImageGrab.grab(window=app.winfo_id()).save(".archive/smoke.png")
     finally:
         app.close()

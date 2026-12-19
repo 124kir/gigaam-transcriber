@@ -1,11 +1,10 @@
 """Local audio archive. No model imports on startup."""
 import json
-import os
 import queue
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, simpledialog
+from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 
 import catalog as cat
@@ -51,6 +50,17 @@ class Library(Reading,tk.Tk):
         self.title("Аудиоархив   /   GigaAM")
         self.path = path
         path.parent.mkdir(parents=True,exist_ok=True)
+        if __import__("os").name=="nt":
+            import msvcrt
+            self.guard = open(str(path)+".lock","a+b")
+            self.guard.seek(0)
+            try:
+                msvcrt.locking(self.guard.fileno(),msvcrt.LK_NBLCK,1)
+            except OSError:
+                self.guard.close()
+                messagebox.showwarning("Аудиоархив","Эта библиотека уже открыта")
+                self.destroy()
+                raise SystemExit(1)
         self.db = cat.connect(path)
         worker.recover(self.db)
         self.events = queue.Queue()
@@ -153,6 +163,8 @@ class Library(Reading,tk.Tk):
         return row[0] if row else default
 
     def close(self):
+        if self.busy and not messagebox.askyesno("Фоновая операция","Завершить работу до окончания операции?"):
+            return
         self.stop.set()
         self.remember()
         if self.player:
@@ -161,6 +173,8 @@ class Library(Reading,tk.Tk):
             self.db.executemany("insert or replace into prefs values(?,?)",
                                 [("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get())])
         self.db.close()
+        if hasattr(self,"guard"):
+            self.guard.close()
         self.destroy()
 
     def task(self,action):
@@ -170,16 +184,19 @@ class Library(Reading,tk.Tk):
         self.busy = True
         self.status.set("Выполняется…")
         def background():
-            db = cat.connect(self.path)
+            db = None
             try:
+                db = cat.connect(self.path)
                 self.events.put(("result",action(db)))
             except Exception as exc:
                 self.events.put(("error",str(exc)))
             finally:
-                db.close()
+                if db:
+                    db.close()
         threading.Thread(target=background,daemon=True).start()
 
     def poll(self):
+        self.after(250,self.poll)
         while not self.events.empty():
             kind,data = self.events.get()
             if kind!="changed":
@@ -187,14 +204,13 @@ class Library(Reading,tk.Tk):
             if kind=="error":
                 self.status.set(data)
             elif callable(data):
-                data()
                 self.status.set("Готово")
+                data()
             else:
                 self.status.set(data or "Готово")
                 self.refresh()
                 if self.fid:
                     self.show(self.fid)
-        self.after(250,self.poll)
 
     def add(self):
         path = filedialog.askdirectory()
@@ -238,11 +254,16 @@ class Library(Reading,tk.Tk):
         automatic = self.autorun.get()
         model = self.model.get()
         def work(db):
+            errors = []
             for root in db.execute("select * from roots").fetchall():
-                cat.scan(db,*root)
+                try:
+                    cat.scan(db,*root)
+                except OSError as exc:
+                    errors.append(str(exc))
             if automatic:
                 self.snapshot,eligible = worker.stable_files(db,self.snapshot)
                 worker.enqueue(db,eligible,model)
+            return " • ".join(errors) or "Сканирование завершено"
         self.task(work)
 
     def ai_panel(self):
@@ -302,15 +323,8 @@ class Library(Reading,tk.Tk):
         ttk.Button(win,text="Поручения архива",command=self.tasks).pack()
 
     def tasks(self):
-        hits = []
-        for data, in self.db.execute("select value from prefs where key like 'analysis:%'"):
-            for item in json.loads(data)["items"]:
-                if item["kind"]!="Поручение":
-                    continue
-                row = self.db.execute("select file,a,title from segments join files f on file=f.id where segments.id=?",(item["id"],)).fetchone()
-                if row:
-                    hits.append((*row,item["owner"]+" "+item["due"],item["quote"]))
-        self.results(hits)
+        from register import register
+        register(self,tree,button,bar)
 
     def search(self):
         from lookup import lookup
@@ -330,6 +344,12 @@ class Library(Reading,tk.Tk):
         table = tree(win,{"Запись":180,"Время":120,"Источник":120,"Фрагмент":480})
         for i,(fid,pos,title,speaker,body) in enumerate(hits):
             table.insert("","end",iid=str(i),values=(title,stamp(pos),speaker,body))
+        def export_hits():
+            from register import export_table
+            path = filedialog.asksaveasfilename(defaultextension=".csv",filetypes=[("CSV","*.csv"),("Excel","*.xlsx")])
+            if path:
+                export_table(path,["Запись","Метка","Источник","Текст"],[(title,stamp(pos),speaker,body) for _,pos,title,speaker,body in hits])
+        ttk.Button(win,text="Экспорт результатов",command=export_hits).pack()
         detail = ttk.Label(win,wraplength=850,padding=10)
         detail.pack(fill="x")
         def select(event):
@@ -428,7 +448,7 @@ class Library(Reading,tk.Tk):
         if not self.busy:
             self.status.set(self.record["path"])
         self.items = cat.current(self.db,fid)
-        self.selected_row = 0
+        self.selected_row = 0 if switched else min(self.selected_row,max(0,len(self.items)-1))
         self.summary.configure(state="normal")
         self.summary.delete("1.0","end")
         self.summary.insert("end",self.record["summary"] or "Сводка отсутствует")
@@ -470,10 +490,13 @@ class Library(Reading,tk.Tk):
         name = filedialog.asksaveasfilename(defaultextension=".txt",filetypes=[(x,"*."+x) for x in ("txt","md","json","srt","vtt","docx")])
         if not name:
             return
-        text = "\n".join(((s+" " if s else "")+(f"[{a}-{b}s] " if a is not None else "")+t) for a,b,s,t in self.items)
+        text = "\n".join(((f"[{a}-{b}s] " if a is not None else "")+(s+" " if s else "")+t) for a,b,s,t in self.items)
         ext = Path(name).suffix.lower()
         fn = {".json":export_json,".srt":export_srt,".vtt":export_vtt,".docx":export_docx}.get(ext)
-        if fn:
+        if ext==".json":
+            data = {"transcript":[dict(start=a,end=b,speaker=s,text=t) for a,b,s,t in self.items]}
+            Path(name).write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf8")
+        elif fn:
             if not fn(text,name):
                 raise ValueError("Экспорт не выполнен. Для субтитров нужны метки каждой реплики.")
         else:

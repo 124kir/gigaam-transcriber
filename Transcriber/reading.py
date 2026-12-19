@@ -18,6 +18,10 @@ class Reading:
         self.text.tag_configure("now",background="#caebff",foreground="#103a54")
         self.text.tag_configure("speaker",foreground="#186b8d",font=("Segoe UI",10,"bold"))
         self.text.bind("<Button-1>",self.follow)
+        self.text.bind("<Button-3>",self.menu)
+        self.undo_stack,self.redo_stack = [],[]
+        self.bind("<Control-z>",lambda e:self.revert(self.undo_stack,self.redo_stack))
+        self.bind("<Control-y>",lambda e:self.revert(self.redo_stack,self.undo_stack))
         self.text.bind("<Double-Button-1>",lambda e:self.edit())
         actions = bar(self.lines)
         button(actions,"Исправить",self.edit)
@@ -64,6 +68,8 @@ class Reading:
                 self.db.execute("update files set pos=? where id=?",(self.player.position,self.fid))
 
     def open_media(self):
+        self.undo_stack.clear()
+        self.redo_stack.clear()
         try:
             if not self.player:
                 self.player = Player()
@@ -135,9 +141,70 @@ class Reading:
                     self.jump(a)
                 break
 
-    def change(self,items):
+    def menu(self,event):
+        self.follow(event)
+        if not self.fid or not self.items:
+            return
+        menu = tk.Menu(self,tearoff=False)
+        menu.add_command(label="Изменить",command=self.edit)
+        menu.add_command(label="Объединить со следующей",command=self.merge)
+        menu.add_command(label="Разделить реплику",command=self.split)
+        menu.add_command(label="Поиск и замена",command=self.replace)
+        menu.add_command(label="Отмена • Ctrl+Z",command=lambda:self.revert(self.undo_stack,self.redo_stack))
+        menu.add_command(label="Повтор • Ctrl+Y",command=lambda:self.revert(self.redo_stack,self.undo_stack))
+        menu.tk_popup(event.x_root,event.y_root)
+
+    def merge(self):
+        i = self.selected_row
+        if i+1>=len(self.items):
+            return
+        a,b,s,t = self.items[i]
+        x,y,name,text = self.items[i+1]
+        if s!=name and not messagebox.askyesno("Разные спикеры","Оставить имя первой реплики?"):
+            return
+        if a is None or x is None:
+            a,b = None,None
+        else:
+            a,b = min(a,x),max(b,y)
+        self.change(self.items[:i]+[(a,b,s,t+" "+text)]+self.items[i+2:])
+
+    def split(self):
+        i = self.selected_row
+        a,b,s,t = self.items[i]
+        text = simpledialog.askstring("Разделить","Вставьте | в месте разделения",initialvalue=t)
+        if not text or text.count("|")!=1:
+            return
+        left,right = text.split("|")
+        mid = None
+        if a is not None:
+            mid = simpledialog.askfloat("Метка","Введите точную границу в секундах",minvalue=a,maxvalue=b)
+            if mid is None:
+                return
+        self.change(self.items[:i]+[(a,mid,s,left.strip()),(mid,b,s,right.strip())]+self.items[i+1:])
+
+    def replace(self):
+        old = simpledialog.askstring("Поиск","Найти в этой записи")
+        if old:
+            count = sum(t.count(old) for _,_,_,t in self.items)
+            if not count:
+                return messagebox.showinfo("Поиск","Совпадений нет")
+            new = simpledialog.askstring("Замена",f"Заменить все совпадения ({count}) на")
+            if new is not None:
+                self.change([(a,b,s,t.replace(old,new)) for a,b,s,t in self.items])
+
+    def revert(self,source,destination):
+        if source and self.focus_get()==self.text:
+            previous = self.items
+            self.change(source[-1],False)
+            source.pop()
+            destination.append(previous)
+
+    def change(self,items,track=True):
         with self.db:
             cat.save(self.db,self.fid,items,"Правка",self.record["rev"])
+        if track:
+            self.undo_stack.append(self.items)
+            self.redo_stack.clear()
         self.show(self.fid)
 
     def edit(self):

@@ -44,9 +44,12 @@ def stable_files(db,previous):
     """Eligible only after two scans with unchanged metadata and no open writer."""
     snapshot = {}
     ready = []
-    for fid,path,size,stamp in db.execute("""select id,path,size,stamp from files f
+    for fid,path,size,stamp,root,deep,exclude in db.execute("""select id,f.path,size,stamp,root,r.deep,r.exclude from files f join roots r on r.path=f.root
         where rev=0 and state='Новая' and size>0 and root in (select path from roots)
         and not exists(select 1 from jobs where file=f.id)"""):
+        relative = Path(path).relative_to(root).parts[:-1]
+        if (relative and not deep) or set(relative).intersection(exclude.split(";")):
+            continue
         snapshot[fid] = size,stamp
         if previous.get(fid)!=(size,stamp):
             continue

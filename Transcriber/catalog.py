@@ -1,4 +1,5 @@
 """Local catalog. Each worker owns a connection."""
+from collections import Counter
 import hashlib
 import json
 import os
@@ -109,8 +110,14 @@ def seconds(value):
 def read_result(path):
     if path.suffix == ".docx":
         from docx import Document
+        from docx.opc.exceptions import PackageNotFoundError
+        from lxml.etree import XMLSyntaxError
         lines = []
-        for p in Document(path).paragraphs:
+        try:
+            document = Document(path)
+        except (PackageNotFoundError,XMLSyntaxError) as exc:
+            raise ValueError("Повреждён DOCX") from exc
+        for p in document.paragraphs:
             if p.text == "Краткая сводка":
                 break
             if p.text not in ("Транскрипт аудио","Текст транскрипта"):
@@ -155,7 +162,10 @@ def import_old(db, fid, path, folders):
             try:
                 items = read_result(src)
                 summary = folder/(name+"_summary.txt")
-                brief = summary.read_text(encoding="utf-8-sig") if summary.is_file() else ""
+                try:
+                    brief = summary.read_text(encoding="utf-8-sig") if summary.is_file() else ""
+                except (OSError,UnicodeError):
+                    brief = ""
                 save(db,fid,items,str(src),0)
             except (BadZipFile,OSError,ValueError,TypeError,KeyError,AttributeError,IndexError):
                 continue
@@ -169,12 +179,17 @@ def scan(db, root, deep=True, exclude=""):
     def fail(error):
         raise error
     seen = set()
+    if not Path(root).is_dir():
+        with db:
+            db.execute("update files set state='Недоступен' where root=?",(str(root),))
+        raise OSError(f"Недоступна папка {root}")
     for parent,dirs,names in os.walk(root,onerror=fail):
         directory = Path(parent)
         folders = [directory/d for d in dirs if d.startswith("gigaam_")]
         dirs[:] = [d for d in dirs if deep and d not in exclude.split(";") and
                    not d.startswith("gigaam_") and d != ".archive"]
         media = [directory/n for n in names if Path(n).suffix.lower() in MEDIA]
+        stems = Counter(p.stem.casefold() for p in media)
         for path in media:
             key = str(path)
             seen.add(key)
@@ -207,9 +222,9 @@ def scan(db, root, deep=True, exclude=""):
                         state = "Проверить" if old["rev"] else "Новая"
                     db.execute("update files set size=?,stamp=?,digest=?,state=? where id=?",
                                (*meta,digest,state,fid))
-                if (not old or not old["rev"]) and sum(p.stem==path.stem for p in media)==1:
+                if (not old or not old["rev"]) and stems[path.stem.casefold()]==1:
                     import_old(db,fid,path,folders)
     with db:
         db.executemany("update files set state='Недоступен' where path=?",
                        [(r[0],) for r in db.execute("select path from files where root=?",(str(root),))
-                        if r[0] not in seen])
+                        if r[0] not in seen and not Path(r[0]).exists()])

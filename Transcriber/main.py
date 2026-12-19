@@ -687,6 +687,13 @@ class App(tk.Tk):
         hf_entry.bind('<KeyRelease>', delayed_save)
         hf_entry.bind('<FocusOut>', lambda e: self.save_settings())
         
+        menu = tk.Menu(self)
+        menu.add_command(label="Открыть аудиоархив · GigaAM v3/v4",
+                         command=lambda: subprocess.Popen(
+                             [sys.executable, os.path.join(_project_dir, "library.py")],
+                             cwd=_project_dir))
+        self.configure(menu=menu)
+
         # Middle frame (Ollama + Diarization)
         mid = ttk.Frame(self, padding="10")
         mid.pack(fill='x')

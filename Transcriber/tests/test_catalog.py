@@ -145,3 +145,46 @@ def test_stability(db,tmp_path):
     snapshot,ready=worker.stable_files(db,snapshot)
     assert not ready
     assert worker.stable_files(db,snapshot)[1]==[1]
+
+
+def test_safe_csv(tmp_path):
+    from register import export_table
+    out = tmp_path/"итог.csv"
+    export_table(out,["Поле"],[[" =SUM(A1)"],["+cmd"],["текст"]])
+    assert out.read_text(encoding="utf-8-sig").splitlines()==["Поле","' =SUM(A1)","'+cmd","текст"]
+
+
+def test_rebuild_restore(tmp_path,db):
+    from maintenance import restore,rebuild
+    (tmp_path/"a.wav").write_bytes(b"abc")
+    c.scan(db,tmp_path)
+    with db:
+        c.save(db,1,[(0,1,"","Ёжик")],"test",0)
+        db.execute("delete from words")
+    assert not c.search(db,"ежик")
+    rebuild(db)
+    assert c.search(db,"ежик")
+    dest = tmp_path/"резерв.db"
+    restore(tmp_path/"data.db",dest)
+    with pytest.raises(FileExistsError):
+        restore(tmp_path/"data.db",dest)
+    copy = c.connect(dest)
+    assert c.search(copy,"ежик")
+    copy.close()
+
+
+def test_exclusion_and_offline(tmp_path,db):
+    root = tmp_path/"диск"
+    sub = root/"копии"
+    sub.mkdir(parents=True)
+    file = sub/"a.wav"
+    file.write_bytes(b"abc")
+    c.scan(db,root,exclude="копии")
+    assert db.execute("select count(*) from files").fetchone()[0]==0
+    c.scan(db,root)
+    c.scan(db,root,False)
+    assert db.execute("select state from files").fetchone()[0]=="Новая"
+    root.rename(tmp_path/"переезд")
+    with pytest.raises(OSError):
+        c.scan(db,root)
+    assert db.execute("select state from files").fetchone()[0]=="Недоступен"

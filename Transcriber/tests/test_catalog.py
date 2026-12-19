@@ -128,3 +128,20 @@ def test_vectors_removed_on_edit(tmp_path,db,monkeypatch):
     with db:
         c.save(db,1,[(1,2,"","Второй")],"edit",1)
     assert db.execute("select count(*) from vectors").fetchone()[0]==0
+
+
+def test_stability(db,tmp_path):
+    import worker
+    p=tmp_path/"аудио.mp3"
+    p.write_bytes(b"abc")
+    with db:
+        db.execute("insert into roots values(?,1,'')",(str(tmp_path),))
+    c.scan(db,tmp_path)
+    snapshot,ready=worker.stable_files(db,{})
+    assert not ready
+    p.write_bytes(b"more")
+    assert not worker.stable_files(db,snapshot)[1]
+    c.scan(db,tmp_path)
+    snapshot,ready=worker.stable_files(db,snapshot)
+    assert not ready
+    assert worker.stable_files(db,snapshot)[1]==[1]

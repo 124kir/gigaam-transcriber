@@ -202,7 +202,7 @@ def scan(db, root, deep=True, exclude=""):
                     fid = old["id"]
                     state = old["state"]
                     if old["digest"] != digest:
-                        state = "Изменён"
+                        state = "Изменён" if old["rev"] else "Новая"
                     elif state=="Недоступен":
                         state = "Проверить" if old["rev"] else "Новая"
                     db.execute("update files set size=?,stamp=?,digest=?,state=? where id=?",

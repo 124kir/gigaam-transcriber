@@ -80,7 +80,7 @@ class Library(Reading,tk.Tk):
         button(nav,"Папки",self.roots)
         button(nav,"Очередь",self.jobs)
         button(nav,"Копия базы",self.backup)
-        self.model = tk.StringVar(value=self.pref("model","v2_rnnt"))
+        self.model = tk.StringVar(value=self.pref("model","v4_ctc" if (worker.ENGINE.parent/"weights/v4_ctc.ckpt").exists() else "v2_rnnt"))
         ttk.Combobox(nav,textvariable=self.model,values=worker.MODELS,state="readonly",width=15).pack(side="left",padx=6)
         button(nav,"Обновить GigaAM",self.update_engine)
         find = bar(self)
@@ -135,6 +135,15 @@ class Library(Reading,tk.Tk):
         self.protocol("WM_DELETE_WINDOW",self.close)
         threading.Thread(target=worker.run,args=(path,self.stop,self.paused,self.events),daemon=True).start()
         self.after(250,self.poll)
+        self.snapshot = {}
+        self.watch = tk.BooleanVar(value=self.pref("watch","0")=="1")
+        self.autorun = tk.BooleanVar(value=self.pref("autorun","0")=="1")
+        self.after(2000,self.monitor)
+
+    def monitor(self):
+        self.after(60000,self.monitor)
+        if self.watch.get() and not self.busy:
+            self.scan()
 
     def report_callback_exception(self,kind,value,tb):
         messagebox.showerror("Аудиоархив",str(value),parent=self)
@@ -197,6 +206,16 @@ class Library(Reading,tk.Tk):
     def roots(self):
         win = tk.Toplevel(self)
         win.title("Наблюдаемые папки")
+        def configure_watch():
+            if self.autorun.get() and not messagebox.askyesno("Автообработка","Автоматически обрабатывать все новые записи выбранной моделью? При первом запуске возможна загрузка весов.",parent=win):
+                self.autorun.set(False)
+            if self.autorun.get():
+                self.watch.set(True)
+            with self.db:
+                self.db.executemany("insert or replace into prefs values(?,?)",
+                    [("watch",str(int(self.watch.get()))),("autorun",str(int(self.autorun.get())))])
+        ttk.Checkbutton(win,text="Сканировать раз в минуту",variable=self.watch,command=configure_watch).pack()
+        ttk.Checkbutton(win,text="Автообработка новых файлов после двух проверок",variable=self.autorun,command=configure_watch).pack()
         for path,deep,exclude in self.db.execute("select * from roots"):
             line = bar(win)
             ttk.Label(line,text=path).pack(side="left")
@@ -216,9 +235,14 @@ class Library(Reading,tk.Tk):
         ttk.Label(win,text="Исключения вводите через ;  •  Удаление из наблюдения сохраняет записи").pack()
 
     def scan(self):
+        automatic = self.autorun.get()
+        model = self.model.get()
         def work(db):
             for root in db.execute("select * from roots").fetchall():
                 cat.scan(db,*root)
+            if automatic:
+                self.snapshot,eligible = worker.stable_files(db,self.snapshot)
+                worker.enqueue(db,eligible,model)
         self.task(work)
 
     def ai_panel(self):

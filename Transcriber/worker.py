@@ -40,6 +40,34 @@ def enqueue(db, ids, model):
                        [(fid,model) for fid in ids])
 
 
+def stable_files(db,previous):
+    """Eligible only after two scans with unchanged metadata and no open writer."""
+    snapshot = {}
+    ready = []
+    for fid,path,size,stamp in db.execute("""select id,path,size,stamp from files f
+        where rev=0 and state='Новая' and size>0 and root in (select path from roots)
+        and not exists(select 1 from jobs where file=f.id)"""):
+        snapshot[fid] = size,stamp
+        if previous.get(fid)!=(size,stamp):
+            continue
+        try:
+            if os.name=="nt":
+                import ctypes
+                api = ctypes.WinDLL("kernel32",use_last_error=True)
+                create = api.CreateFileW
+                create.restype = ctypes.c_void_p
+                handle = create(path,0x80000000,1,None,3,0,None)
+                if handle==ctypes.c_void_p(-1).value:
+                    continue
+                api.CloseHandle(ctypes.c_void_p(handle))
+            st = Path(path).stat()
+            if (st.st_size,st.st_mtime_ns)==(size,stamp):
+                ready.append(fid)
+        except OSError:
+            continue
+    return snapshot,ready
+
+
 def recover(db):
     with db:
         db.execute("update jobs set state='interrupted' where state='running'")

@@ -33,12 +33,13 @@ def test_timeline():
 def test_review_second_pass_and_scope(monkeypatch):
     db = sample()
     monkeypatch.setattr(assistant,"models",lambda:["demo"])
-    def extract(model,task,sources):
-        return [dict(id=i,kind="Факт",quote=t.split(" | ")[-1],owner="",due="")
-                for i,t in sources.items() if i%2 or task.startswith("Перепроверь")]
-    monkeypatch.setattr(assistant,"extract",extract)
+    def select(model,task,sources,*,reuse):
+        return [i for i in sources if i%2 or task.startswith("Перепроверь")]
+    monkeypatch.setattr(assistant,"select_evidence",select)
+    monkeypatch.setattr(assistant,"extract",lambda model,task,sources:[
+        dict(id=i,kind="Факт",quote=t,owner="",due="") for i,t in sources.items()])
     report = []
-    hits = assistant.analyze(db,"demo","Договор",scope={"start":"2025-01-01"},report=report)
+    hits = assistant.analyze(db,"demo","Обзор",scope={"start":"2025-01-01"},report=report)
     assert len(hits)==85 and hits[-1][:2]==(1,84)
     assert "записей 1" in report[0]
     assert json.loads(db.execute("select payload from analyses").fetchone()[0])["summary"]==report[0]
@@ -58,3 +59,28 @@ def test_dual_output():
     plain = SimpleNamespace(text="слово")
     assert transcript(plain)=="слово"
     assert transcript({"ctc":plain,"e2e":SimpleNamespace(text="Слово.")})=="Слово."
+
+
+def test_truncated_review_never_saved(monkeypatch):
+    db = sample()
+    monkeypatch.setattr(assistant,"models",lambda:["demo"])
+    def truncated(endpoint,payload):
+        assert payload["keep_alive"]=="30s"
+        assert 0<payload["options"]["num_predict"]<=2048
+        return {"done_reason":"length","response":"{}"}
+    monkeypatch.setattr(assistant,"api",truncated)
+    with pytest.raises(ValueError,match="обрезан"):
+        assistant.analyze(db,"demo","Договор",scope={})
+    assert not db.execute("select 1 from analyses").fetchone()
+
+def test_unknown_evidence(monkeypatch):
+    monkeypatch.setattr(assistant,"api",lambda *args:{"response":'{"ids":[2]}'})
+    with pytest.raises(ValueError,match="неизвестный"):
+        assistant.select_evidence("demo","тема",{1:"факт"},reuse=False)
+
+def test_lexical_backstop_is_distinct_and_scoped(monkeypatch):
+    db = sample()
+    monkeypatch.setattr(assistant,"models",lambda:["demo"])
+    monkeypatch.setattr(assistant,"select_evidence",lambda *a,**kw:[])
+    hits = assistant.analyze(db,"demo","Договор срок",scope={"start":"2025-01-01"})
+    assert len(hits)==85 and all(h[0]==1 and h[3]=="По словам · проверить" for h in hits)

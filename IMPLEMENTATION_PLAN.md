@@ -1,4 +1,37 @@
-# Порядок приёмки
+# Приёмка Transcribes_ALL 2.0 · 20.12.2026
+
+База итерации — a070fc4. [Измерения и ограничения](MODERNIZATION_REPORT.md). Исходные записи остаются на месте. Веса, каталоги и архивные удаления Whisper не входят в коммиты.
+
+| Направление | Проверено | До выпуска |
+|---|---|---|
+| Библиотека | Предпросмотр, 419 копий, повторный импорт, перенос корня, версии, резервирование v1, авария между этапами | Отключение реального внешнего диска во время чтения, длительное наблюдение за медленной сетевой копией |
+| Спикеры | Отдельная очередь, интервалы, сохранение правок, WeSpeaker на CPU | С доступом HF_TOKEN проверить pyannote 3.1, короткие и одновременные реплики на размеченных записях |
+| Распознавание | CUDA v2/v3/v4 CTC на четырёх записях, CPU и OOM v4 | Согласованный эталон для WER, сравнение CPU всех версий при одинаковой нагрузке |
+| Интерфейс | Статистика, оценка времени, фильтры, страницы, две темы, два размера окна, вывод VLC | Проверить переход между мониторами при 125–200%, длительное воспроизведение и потери буферов |
+| Поиск | Два локальных ONNX, гибрид с FTS5, 20 вопросов | Независимые вопросы к реальному архиву и затраты на большой векторный индекс |
+| Анализ | Короткий пример Ollama, повторный проход, цитаты, история и поручения | Ручная оценка полноты решений и фактов на длинных встречах с известными ответами |
+
+Перед выпуском пройти все 20 сценариев исходного ТЗ на чистой установке, проверить лицензии зависимостей и восстановление из копии. До этого тег 2.0 не ставить.
+
+## Воспроизведение проверок
+
+Команды выполняются из Transcriber в PowerShell в подготовленном окружении. Для проверок на записях нужен gigaam_config.json с путём к первому файлу. Используйте отдельную рабочую копию на диске с запасом места. Для замеров нужны установленные модели, FFmpeg и публичный пример .archive/example.wav. Тест VLC воспроизводит звук.
+
+```powershell
+.\venv\Scripts\python.exe -X utf8 -m pytest -q
+.\venv\Scripts\python.exe smoke_import.py --configured-recordings --full
+.\venv\Scripts\python.exe smoke_import.py --configured-recordings --diar
+foreach ($model in 'v2_ctc','v3_ctc','v4_ctc') { .\venv\Scripts\python.exe bench_recordings.py cuda --configured-recordings --model $model }
+.\venv\Scripts\python.exe bench_recordings.py cuda --configured-recordings --model v4_ctc --diar
+.\venv\Scripts\python.exe bench_recordings.py cpu --configured-recordings --model v4_ctc
+.\venv\Scripts\python.exe bench_search.py multilingual-e5-small
+.\venv\Scripts\python.exe bench_search.py paraphrase-multilingual-MiniLM-L12-v2
+.\venv\Scripts\python.exe smoke_formats.py
+.\venv\Scripts\python.exe smoke_real.py
+```
+
+---
+## Исторический план до a070fc4
 
 Точка возврата main f51e460. Существующие удаления Whisper вне области изменений.
 Рабочая ветка codex/audio-library. Не включать базы и модели в Git.

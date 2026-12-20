@@ -248,6 +248,7 @@ class Reading:
                 self.change([(a,b,name if (s==old if all_rows else i==index) else s,t)
                              for i,(a,b,s,t) in enumerate(self.items)])
                 win.destroy()
+                self.text.focus_set()
             ttk.Button(win,text="Только эта реплика",command=lambda:apply(False)).pack()
             if old:
                 count = sum(s==old for _,_,s,_ in self.items)

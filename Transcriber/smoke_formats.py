@@ -44,8 +44,14 @@ def check(path):
 if __name__=="__main__":
     with tempfile.TemporaryDirectory(dir=".archive") as tmp:
         ok = []
-        for ext in ("wav","mp3","m4a","flac","ogg","opus","aac","mp4"):
+        from catalog import MEDIA
+        for ext in sorted(suffix[1:] for suffix in MEDIA):
             path = Path(tmp)/("Пример."+ext)
-            subprocess.run(["ffmpeg","-v","error","-nostdin","-i",".archive/example.wav","-t","6",str(path)],check=True)
+            opts = {"amr":["-ar","8000","-ac","1","-c:a","libopencore_amrnb"],
+                    "m4b":["-f","ipod"],"avi":["-c:a","mp3"]}.get(ext,[])
+            if subprocess.run(["ffmpeg","-v","error","-nostdin","-i",".archive/example.wav","-t","6",*opts,str(path)]).returncode:
+                print(ext,"encoding failed",flush=True)
+                ok.append(False)
+                continue
             ok.append(check(path))
         assert all(ok)

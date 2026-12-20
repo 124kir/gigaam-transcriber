@@ -76,23 +76,69 @@ def verified(db,results,by_id):
         if not now or tuple(now)!=tuple(old[k] for k in ("file","a","b","body")) or item["quote"] not in now["body"]:
             raise ValueError("Источник изменился. Повторите анализ.")
         item.update(file=old["file"],a=old["a"],b=old["b"])
+        if "recorded" in old.keys():
+            item.update(recorded=old["recorded"],speaker=old["speaker"],title=old["title"])
 
 
-def analyze(db,model,task,file=None,morph=False,embedding=""):
+def review(model,task,hits,stop,progress):
+    import timeline
+    batches = []
+    batch = {}
+    size = 0
+    for h in hits:
+        text = timeline.label(h)+" · "+h["speaker"]+" | "+h["body"]
+        if len(text)>3500:
+            raise ValueError("Разделите длинную реплику перед анализом")
+        if batch and (size+len(text)>3500 or len(batch)>=30):
+            batches.append(batch)
+            batch,size = {},0
+        batch[h["id"]] = text
+        size += len(text)
+    if batch:
+        batches.append(batch)
+    bodies = {h["id"]:h["body"] for h in hits}
+    found = {}
+    for i,group in enumerate(batches,1):
+        for prompt in ("Найди свидетельства, включая изменения и подтверждения исполнения. ",
+                       "Перепроверь все реплики на пропуски, включая короткие ответы и отмены. "):
+            if stop and stop.is_set():
+                raise InterruptedError("Анализ остановлен")
+            if progress:
+                progress(f"Группа {i}/{len(batches)} · {prompt}")
+            items = extract(model,prompt+"Цитируй только слова после разделителя |. "+task,group)
+            for item in validate({"items":items},bodies):
+                found.setdefault((item["id"],item["quote"]),item)
+    order = {h["id"]:i for i,h in enumerate(hits)}
+    return sorted(found.values(),key=lambda r:order[r["id"]])
+
+
+def analyze(db,model,task,file=None,morph=False,embedding="",*,scope=None,report=None,stop=None,progress=None):
     if model not in models():
         raise ValueError("Выберите установленную локальную модель Ollama")
-    if file:
+    wide = scope is not None and not file
+    if wide:
+        import timeline
+        hits = timeline.sources(db,**scope)
+    elif file:
         hits = db.execute("select s.*,title from segments s join files f on f.id=s.file where file=? order by s.id",(file,)).fetchall()
     else:
         hits = catalog.search(db,task,limit=20,morph=morph,any_word=True)
-    if embedding and not file:
+    if embedding and not file and not wide:
         from semantic import build, hybrid
         build(db,embedding)
         hits = hybrid(db,task,hits,embedding,20)
     by_id = {h["id"]:h for h in hits}
-    result = []
+    labels = dict(topic="тема",start="с",end="по",folder="папка",speaker="спикер",tag="тег")
+    filters = ", ".join(f"{label} {scope[k]}" for k,label in labels.items() if scope and scope.get(k))
+    mode = ("Обзор · "+(filters or "все тексты") if wide else
+            "Открытая запись" if file else "До 20 кандидатов · "+(embedding or "FTS5"))
+    summary = (f"{mode} · записей {len({h['file'] for h in hits})}, реплик {len(hits)}. "
+               "Только текущие тексты. Возможны пропуски. Отсутствие подтверждения не доказывает неисполнение.")
+    if report is not None:
+        report.append(summary)
+    result = review(model,task,hits,stop,progress) if wide else []
     batch = {}
-    for h in hits:
+    for h in ([] if wide else hits):
         if len(h["body"])>4500:
             raise ValueError("Слишком длинная реплика. Разделите текст перед анализом.")
         if batch and sum(map(len,batch.values()))+len(h["body"])>4500:
@@ -114,11 +160,11 @@ def analyze(db,model,task,file=None,morph=False,embedding=""):
             verified(db,result,by_id)
             revision = hits[0]["rev"] if file else None
             payload = json.dumps(dict(model=model,task=task,version=2,temperature=0,date=datetime.now().isoformat(),
-                                     rev=revision,items=result),ensure_ascii=False)
+                                     rev=revision,summary=summary,items=result),ensure_ascii=False)
             db.execute("insert into analyses(file,rev,payload) values(?,?,?)",(file,revision,payload))
             if file and result:
                 if not db.execute("update files set summary=? where id=? and rev=?",
                                   ("\n".join(f"{r['kind']} · {r['quote']}" for r in result),file,revision)).rowcount:
                     raise ValueError("Расшифровка изменилась")
                 db.execute("insert or replace into prefs values(?,?)",(f"analysis:{file}",payload))
-    return [(by_id[r["id"]]["file"],by_id[r["id"]]["a"],by_id[r["id"]]["title"],r["kind"],r["quote"]) for r in result]
+    return [(by_id[r["id"]]["file"],by_id[r["id"]]["a"],timeline.label(by_id[r["id"]]) if wide else by_id[r["id"]]["title"],r["kind"],r["quote"]) for r in result]

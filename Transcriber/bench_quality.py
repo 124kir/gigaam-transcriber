@@ -39,6 +39,12 @@ def score(ref,hyp):
                    empty=int(not b),number_errors=edits(re.findall(r"\d+",ref),re.findall(r"\d+",hyp))[0],digits=len(re.findall(r"\d+",ref)))
 
 
+def transcript(result):
+    if isinstance(result,dict):
+        result = next(result[k] for k in ("e2e","rnnt","ctc") if k in result)
+    return result.text
+
+
 def run(name,count):
     assert name in MODELS and count>0
     sys.path.insert(0,str(ENGINE))
@@ -72,7 +78,7 @@ def run(name,count):
             text = model.transcribe(str(wav))
             torch.cuda.synchronize()
             seconds += time.perf_counter()-start
-            total.update(score(refs[key],str(text)))
+            total.update(score(refs[key],transcript(text)))
             n += 1
             if n==count:
                 break

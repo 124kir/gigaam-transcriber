@@ -10,6 +10,7 @@ from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 
 import catalog as cat
+import timeline
 import worker
 
 import browse
@@ -125,6 +126,7 @@ class Library(Reading,tk.Tk):
         self.use_vectors = tk.BooleanVar(value=self.pref("hybrid","0")=="1")
         ttk.Checkbutton(find,text="По смыслу",variable=self.use_vectors).pack(side="left")
         button(find,"Найти",self.search)
+        button(find,"Хронология",self.chronology)
         button(find,"ИИ и поручения",self.ai_panel)
         self.find = find
         self.status = tk.StringVar(value="Добавьте папку с записями")
@@ -190,6 +192,9 @@ class Library(Reading,tk.Tk):
         self.bind("<F3>",lambda e:self.next_text())
         button(self.tools,"Найти в тексте",self.next_text)
         self.refresh()
+        last = self.pref("last_file","")
+        if last.isdigit() and self.db.execute("select 1 from files where id=?",(last,)).fetchone():
+            self.show(int(last))
         self.protocol("WM_DELETE_WINDOW",self.close)
         self.queue_worker = threading.Thread(target=worker.run,args=(path,self.stop,self.paused,self.events),daemon=True)
         self.queue_worker.start()
@@ -247,7 +252,7 @@ class Library(Reading,tk.Tk):
             self.player.close()
         with self.db:
             self.db.executemany("insert or replace into prefs values(?,?)",
-                                [("dark",str(int(self.dark.get()))),("advanced",json.dumps(self.filters)),("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get()),("cpu",str(int(self.cpu.get()))),("hybrid",str(int(self.use_vectors.get()))),("embedding",self.embedding.get())])
+                                [("last_file",str(self.fid or "")),("dark",str(int(self.dark.get()))),("advanced",json.dumps(self.filters)),("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get()),("cpu",str(int(self.cpu.get()))),("hybrid",str(int(self.use_vectors.get()))),("embedding",self.embedding.get())])
         self.db.close()
         if hasattr(self,"guard"):
             self.guard.close()
@@ -422,22 +427,24 @@ class Library(Reading,tk.Tk):
             if selected:
                 self.task(compute)
         ttk.Button(win,text="Дополнить смысловой индекс",command=index).pack()
-        def ask(file):
+        def ask(file,scope=None):
             task = template.get() if file else question.get()
             if not task.strip():
-                return
+                return messagebox.showinfo("Обзор","Введите вопрос для анализа",parent=win)
             name = model.get()
             emb = embedding.get().strip() if self.use_vectors.get() else ""
             morph = self.morph.get()
             with self.db:
                 self.db.executemany("insert or replace into prefs values(?,?)",[("embedding",emb),("ollama",name)])
             def work(db):
+                report = []
                 with worker.RESOURCE:
-                    result = ai.analyze(db,name,task,file,morph,emb)
+                    result = ai.analyze(db,name,task,file,morph,emb,scope=scope,report=report,
+                                        stop=self.stop,progress=self.progress)
                 def present():
                     if file and self.fid==file:
                         self.show(file)
-                    self.results(result)
+                    self.results(result,report[0])
                 return present
             if self.busy:
                 return messagebox.showinfo("Операция","Дождитесь окончания операции")
@@ -446,8 +453,16 @@ class Library(Reading,tk.Tk):
         ttk.Button(win,text="Сводка с цитатами",command=lambda:ask(self.fid),
                    state="normal" if self.fid else "disabled").pack()
         ttk.Label(win,text="Вопрос по архиву • поиск по словам вопроса").pack(anchor="w")
-        ttk.Entry(win,textvariable=question).pack(fill="x")
-        ttk.Button(win,text="Найти ответы в репликах",command=lambda:ask(None)).pack()
+        ttk.Combobox(win,textvariable=question,values=[
+            "Какие поручения были даны за месяц?",
+            "Какие решения изменились? Найди исходные и новые решения.",
+            "Что обсуждалось по договору?",
+            "Какие вопросы повторяются на совещаниях?",
+            "Какие обязательства остались невыполненными? Ищи также свидетельства исполнения."
+        ]).pack(fill="x")
+        ttk.Button(win,text="Найти факт · до 20 реплик",command=lambda:ask(None)).pack()
+        ttk.Button(win,text="Обзор по группам · выбрать период и источники",
+                   command=lambda:self.chronology(lambda scope:ask(None,scope),win)).pack()
         ttk.Button(win,text="Поручения архива",command=self.tasks).pack()
         ttk.Button(win,text="История анализов",command=self.analysis_history).pack()
 
@@ -501,12 +516,50 @@ class Library(Reading,tk.Tk):
                 return lambda:self.results(results)
             self.task(work)
 
-    def results(self,hits):
+    def chronology(self,callback=None,parent=None):
+        win = tk.Toplevel(parent or self)
+        win.title("Обзор · два прохода Ollama" if callback else "Хронология по словам")
+        win.grab_set()
+        fields = {}
+        for key,label in (("topic","Слова темы"),("start","С даты записи (ГГГГ-ММ-ДД)"),
+                          ("end","По дату включительно"),("folder","Папка с подпапками"),
+                          ("tag","Тег"),("speaker","Спикер")):
+            ttk.Label(win,text=label).pack(anchor="w")
+            fields[key] = tk.StringVar(value=self.query.get() if key=="topic" and not callback else "")
+            ttk.Entry(win,textvariable=fields[key],width=55).pack(fill="x")
+        def folder():
+            path = filedialog.askdirectory(parent=win)
+            if path:
+                fields["folder"].set(path)
+        ttk.Button(win,text="Выбрать папку",command=folder).pack()
+        ttk.Label(win,text="Пустые поля включают все тексты. Период исключает записи без даты.").pack()
+        def apply():
+            scope = {k:v.get().strip() for k,v in fields.items()}
+            scope["morph"] = self.morph.get()
+            try:
+                start,end = timeline.day(scope["start"]),timeline.day(scope["end"])
+                if start and end and start>end:
+                    raise ValueError()
+            except ValueError:
+                return messagebox.showerror("Период","Проверьте даты ГГГГ-ММ-ДД и порядок границ",parent=win)
+            win.destroy()
+            if callback:
+                return callback(scope)
+            def work(db):
+                rows = timeline.sources(db,**scope)
+                hits = [(h["file"],h["a"],timeline.label(h),h["speaker"],h["body"]) for h in rows]
+                return lambda:self.results(hits,"Хронология · текущие тексты · событий "+str(len(hits)))
+            self.task(work)
+        ttk.Button(win,text="Начать обзор" if callback else "Показать события",command=apply).pack()
+
+    def results(self,hits,summary=""):
         if not hits:
-            return messagebox.showinfo("Поиск","Совпадений нет")
+            return messagebox.showinfo("Поиск",summary+"\nСовпадений нет")
         win = tk.Toplevel(self)
         win.title("Источники • двойной щелчок для перехода")
-        table = tree(win,{"Запись":180,"Время":120,"Источник":120,"Фрагмент":480})
+        if summary:
+            ttk.Label(win,text=summary,wraplength=850).pack(fill="x")
+        table = tree(win,{"Запись":300,"Время":120,"Источник":120,"Фрагмент":480})
         for i,(fid,pos,title,speaker,body) in enumerate(hits):
             table.insert("","end",iid=str(i),values=(title,stamp(pos),speaker,body))
         def export_hits():
@@ -519,12 +572,14 @@ class Library(Reading,tk.Tk):
         detail.pack(fill="x")
         def select(event):
             if table.selection():
-                detail.configure(text=hits[int(table.selection()[0])][4][:1500])
+                row = hits[int(table.selection()[0])]
+                detail.configure(text=row[2]+" · "+row[3]+"\n"+row[4][:1500])
         def open_hit(event):
             if table.selection():
                 self.go(*hits[int(table.selection()[0])][:2])
                 win.destroy()
         table.bind("<<TreeviewSelect>>",select)
+        ttk.Button(win,text="Открыть источник",command=lambda:open_hit(None)).pack()
         table.bind("<Double-Button-1>",open_hit)
         table.bind("<Return>",open_hit)
 
@@ -716,10 +771,19 @@ class Library(Reading,tk.Tk):
             ttk.Label(win,text=label).pack()
             fields[key] = tk.StringVar(value=self.record[key])
             ttk.Entry(win,textvariable=fields[key],width=65).pack()
+        key = f"recorded:{self.fid}"
+        recorded = tk.StringVar(value=self.pref(key,""))
+        ttk.Label(win,text="Дата записи ГГГГ-ММ-ДД · пусто, если неизвестна").pack()
+        ttk.Entry(win,textvariable=recorded).pack()
         star = tk.IntVar(value=self.record["star"])
         ttk.Checkbutton(win,text="Избранное",variable=star).pack()
         def apply():
+            try:
+                value = timeline.day(recorded.get())
+            except ValueError:
+                return messagebox.showerror("Дата","Укажите дату ГГГГ-ММ-ДД или очистите поле",parent=win)
             with self.db:
+                self.db.execute("insert or replace into prefs values(?,?)",(key,value))
                 self.db.execute("update files set title=?,tags=?,notes=?,star=? where id=?",
                                 (*[v.get() for v in fields.values()],star.get(),self.fid))
             win.destroy()

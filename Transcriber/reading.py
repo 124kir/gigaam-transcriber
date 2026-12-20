@@ -146,6 +146,7 @@ class Reading:
         if not self.fid or not self.items:
             return
         menu = tk.Menu(self,tearoff=False)
+        menu.add_command(label="Спикер / объединить голоса",command=self.rename)
         menu.add_command(label="Изменить",command=self.edit)
         menu.add_command(label="Объединить со следующей",command=self.merge)
         menu.add_command(label="Разделить реплику",command=self.split)
@@ -231,9 +232,26 @@ class Reading:
     def rename(self):
         if self.fid and self.items:
             old = self.items[self.selected_row][2]
-            name = simpledialog.askstring("Спикер",f"Новое имя для всех реплик «{old}»",initialvalue=old)
-            if name:
-                self.change([(a,b,name if s==old else s,t) for a,b,s,t in self.items])
+            win = tk.Toplevel(self)
+            win.title("Исправить спикера")
+            win.grab_set()
+            ttk.Label(win,text=f"Сейчас — {old or 'без подписи'}. Выберите голос или введите имя").pack()
+            names = sorted({s for _,_,s,_ in self.items if s})
+            target = ttk.Combobox(win,values=names)
+            target.set(old)
+            target.pack(fill="x")
+            index = self.selected_row
+            def apply(all_rows):
+                name = target.get().strip()
+                if not name or name==old:
+                    return
+                self.change([(a,b,name if (s==old if all_rows else i==index) else s,t)
+                             for i,(a,b,s,t) in enumerate(self.items)])
+                win.destroy()
+            ttk.Button(win,text="Только эта реплика",command=lambda:apply(False)).pack()
+            if old:
+                count = sum(s==old for _,_,s,_ in self.items)
+                ttk.Button(win,text=f"Заменить во всей записи ({count})",command=lambda:apply(True)).pack()
 
     def history(self):
         if not self.fid:

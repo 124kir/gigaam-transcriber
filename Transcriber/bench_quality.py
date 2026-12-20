@@ -45,7 +45,7 @@ def transcript(result):
     return result.text
 
 
-def run(name,count):
+def run(name,count,numbers=False):
     assert name in MODELS and count>0
     sys.path.insert(0,str(ENGINE))
     import soundfile as sf
@@ -74,12 +74,18 @@ def run(name,count):
             if sf.info(wav).duration>29.9:
                 continue
             digest.update(data+refs[key].encode())
+            n += 1
+            if numbers and not re.search(r"\d",refs[key]):
+                if n==count:
+                    break
+                continue
             start = time.perf_counter()
             text = model.transcribe(str(wav))
             torch.cuda.synchronize()
             seconds += time.perf_counter()-start
             total.update(score(refs[key],transcript(text)))
-            n += 1
+            if numbers:
+                print(n,transcript(text),flush=True)
             if n==count:
                 break
     assert n==count
@@ -87,4 +93,4 @@ def run(name,count):
 
 
 if __name__=="__main__":
-    run(sys.argv[1],int(sys.argv[2]))
+    run(sys.argv[1],int(sys.argv[2]),"--numbers" in sys.argv)

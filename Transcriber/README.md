@@ -25,7 +25,7 @@ pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.
 :: 2. остальные зависимости
 pip install -r requirements.txt
 
-:: 3. GigaAM без проверки зависимостей (пакет заявляет torch<=2.5.1, но с 2.8 работает)
+:: 3. Только старый режим. Конфликты pip check с torch, torchaudio и onnxruntime.
 pip install gigaam==0.1.0 --no-deps
 ```
 

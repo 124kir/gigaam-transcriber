@@ -27,7 +27,7 @@ def run(seconds):
         def process():
             db = catalog.connect(folder/"test.db")
             while worker.process(db,threading.Event()):
-                print([tuple(r) for r in db.execute("select state,elapsed from jobs")],flush=True)
+                print([tuple(r) for r in db.execute("select state,elapsed,case when error is null then null when error='Нет текста' then 'empty' else 'failure' end from jobs")],flush=True)
             db.close()
         thread = threading.Thread(target=process)
         thread.start()

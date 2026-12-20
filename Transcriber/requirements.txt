@@ -4,7 +4,8 @@
 #   с GPU:  pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 #   на CPU: pip install torch==2.8.0 torchaudio==2.8.0
 # Шаг 2. pip install -r requirements.txt
-# Шаг 3. pip install gigaam==0.1.0 --no-deps
+# Для v4_ctc в библиотеке далее используйте update_gigaam.ps1 (см. USER_GUIDE.md).
+# Только для старого интерфейса в отдельном окружении: pip install gigaam==0.1.0 --no-deps
 #   (gigaam заявляет torch<=2.5.1, но с torch 2.8 работает; зависимости перечислены ниже)
 
 # Общие

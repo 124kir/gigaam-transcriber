@@ -7,6 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from bench_holdout import peak
 from bench_recordings import probe, ENGINE, HOME
 from catalog import connect, fingerprint, save, search
 
@@ -46,7 +47,7 @@ def run(n):
                 assert any(h["file"]==i for h in search(db,rows[0][-1],limit=-1))
             print(i,round(duration,2),round(elapsed,3),len(rows),
                   round(torch.cuda.memory_allocated()/2**20),round(torch.cuda.max_memory_allocated()/2**20),
-                  round(torch.cuda.memory_reserved()/2**20),flush=True)
+                  round(torch.cuda.memory_reserved()/2**20),peak(),flush=True)
 
 
 if __name__=="__main__":

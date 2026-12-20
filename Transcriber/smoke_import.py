@@ -18,7 +18,7 @@ def check(root):
         for file in root.glob("*.mp3"):
             folders = [p for p in root.iterdir() if p.is_dir() and
                        p.name.startswith("gigaam_"+file.stem.strip(" ._")+"_")]
-            if not folders:
+            if not folders and not args.full:
                 continue
             for src in [file]+[p for f in folders for p in f.iterdir()
                                if p.suffix.lower() in {".txt",".json",".srt",".vtt",".docx"} and
@@ -49,10 +49,11 @@ def check(root):
             catalog.scan(db,moved)
             assert counts()==before
             assert all(digest(src)==sha for src,sha in sources.items())
-            print("files versions segments",before,"verified sources",len(sources))
+            print("files versions segments",before,"verified sources",len(sources),flush=True)
+            print("duration errors unique",db.execute("select sum(duration),sum(probe_error is not null),count(distinct digest) from files").fetchone()[:],flush=True)
             if args.diar:
                 import worker, threading, diarization
-                media = db.execute("select id from files order by duration desc limit 1").fetchone()[0]
+                media = db.execute("select id from files where rev>0 order by duration desc limit 1").fetchone()[0]
                 original = [row[:2]+row[3:] for row in catalog.current(db,media)]
                 worker.enqueue(db,[media],diarization.LOCAL)
                 worker.process(db,threading.Event())
@@ -67,6 +68,7 @@ def check(root):
 if __name__=="__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--configured-recordings",action="store_true",required=True)
+    parser.add_argument("--full",action="store_true")
     parser.add_argument("--diar",action="store_true")
     args = parser.parse_args()
     check(Path(json.loads(Path("gigaam_config.json").read_text(encoding="utf8"))["files"][0]).parent)

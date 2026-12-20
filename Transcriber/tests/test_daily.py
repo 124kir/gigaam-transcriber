@@ -144,3 +144,43 @@ def test_stale_query_and_phrase(tmp_path):
         catalog.save(db,1,[(1,2,"","Привет мир")],"fixture",0)
     assert lookup(db,'"Привет мир"',False,"not-installed")[0][1]==1
     db.close()
+
+
+def test_paging_filter_eta(tmp_path):
+    import browse
+    db=catalog.connect(tmp_path/"paged")
+    try:
+        with db:
+            db.executemany("insert into files(id,title,duration,size,stamp,state,root,tags) values(?,?,60,100,0,'Новая','дом','важно')",
+                           [(i,f"Тест {i}") for i in range(1,151)])
+            catalog.save(db,1,[(0,1,"Елена","Текст")],"test",0)
+            db.execute("insert into jobs(file,state,elapsed,model) values(1,'done',12,'v4_ctc')")
+            db.execute("insert into jobs(file,state,model) values(2,'queued','v4_ctc')")
+        assert len(browse.page(db,{},"Тест","title",1)[0])==50
+        assert browse.page(db,{"Спикер":"лена","Папка":"ДОМ","Тег":"важно","Минут от":"1"},"","stamp desc",0)[0][0]["id"]==1
+        assert len(browse.page(db,{"Статус":"очереди"},"","duration",0)[0])==1
+        ordered = browse.page(db,{},"","state",0)[0]
+        assert ordered[0]["id"]==2
+        assert not any(row["copies"] for row in ordered)
+        with db:
+            db.execute("update files set digest='shared' where id in (1,2)")
+        assert browse.page(db,{},"","state",0)[0][0]["copies"]==2
+        assert "00:00:12" in browse.statistics(db)
+        with pytest.raises(ValueError):
+            browse.page(db,{},"","invalid",0)
+    finally:
+        db.close()
+
+
+def test_oom_cpu_fallback(monkeypatch):
+    import worker
+    calls=[]
+    def recognize(path,model,out,device):
+        calls.append(device)
+        if device=="auto":
+            raise RuntimeError("CUDA out of memory")
+    from unittest.mock import Mock
+    monkeypatch.setitem(sys.modules,"torch",Mock())
+    monkeypatch.setattr(worker,"recognize",recognize)
+    assert worker.with_fallback("a","v4_ctc","out","auto")=="cpu (CUDA OOM)"
+    assert calls==["auto","cpu"]

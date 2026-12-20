@@ -31,12 +31,12 @@ def embed(name,texts):
         yield array("f",(x/norm for x in vector)).tobytes()
 
 
-def build(db,name,stop=None):
+def build(db,name,stop=None,progress=None):
     key = encoder(name)
     db.execute("""create table if not exists vectors(
         segment integer references segments(id) on delete cascade,
         model text, data blob, primary key(segment,model))""")
-    cursor = 0
+    cursor = indexed = 0
     while True:
         if stop and stop.is_set():
             raise InterruptedError("Индексация остановлена")
@@ -45,6 +45,9 @@ def build(db,name,stop=None):
         if not batch:
             break
         cursor = batch[-1][0]
+        indexed += len(batch)
+        if progress:
+            progress(f"Индексация · {indexed} реплик")
         vectors = list(embed(name,[r[1] for r in batch]))
         with db:
             db.executemany("""insert or ignore into vectors select id,?,? from segments where id=?""",

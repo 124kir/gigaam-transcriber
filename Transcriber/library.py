@@ -12,7 +12,8 @@ from pathlib import Path
 import catalog as cat
 import worker
 
-STATES={"queued":"В очереди","running":"Обработка","done":"Готово","error":"Ошибка","interrupted":"Прервано","cancelled":"Отменено"}
+import browse
+from browse import STATES
 from exports import format_vtt_time, export_json, export_srt, export_vtt, export_docx
 
 
@@ -50,6 +51,9 @@ from reading import Reading
 
 class Library(Reading,tk.Tk):
     def __init__(self, path):
+        if os.name=="nt":
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
         super().__init__()
         self.title("Аудиоархив   /   GigaAM")
         self.path = path
@@ -73,7 +77,7 @@ class Library(Reading,tk.Tk):
         self.busy = False
         self.fid = None
         self.geometry(self.pref("geometry","1190x680"))
-        self.minsize(1010,570)
+        self.minsize(990,570)
         style = ttk.Style(self)
         style.theme_use("clam")
         style.configure("Treeview",rowheight=29,font=("Segoe UI",10))
@@ -87,6 +91,9 @@ class Library(Reading,tk.Tk):
         style.configure("TNotebook.Tab",padding=(12,5))
         style.map("TNotebook.Tab",background=[("selected","#ffffff")])
         self.configure(padx=10,pady=8,bg="#eff3f9")
+        self.dark = tk.BooleanVar(value=self.pref("dark","0")=="1")
+        self.page = 0
+        self.filters = json.loads(self.pref("advanced","{}"))
         nav = bar(self)
         ttk.Label(nav,text="Аудиоархив",font=("Segoe UI",16,"bold")).pack(side="left",padx=8)
         button(nav,"+ Папка",self.add)
@@ -94,11 +101,17 @@ class Library(Reading,tk.Tk):
         button(nav,"Папки",self.roots)
         button(nav,"Очередь",self.jobs)
         button(nav,"Копия базы",self.backup)
+        ttk.Checkbutton(nav,text="Тёмная тема",variable=self.dark,command=lambda:browse.theme(self)).pack(side="right")
+        nav = bar(self)
         self.model = tk.StringVar(value=self.pref("model","v4_ctc" if (worker.ENGINE.parent/"weights/v4_ctc.ckpt").exists() else "v2_rnnt"))
         ttk.Combobox(nav,textvariable=self.model,values=worker.MODELS,state="readonly",width=15).pack(side="left",padx=6)
         button(nav,"Обновить GigaAM",self.update_engine)
         self.cpu = tk.BooleanVar(value=self.pref("cpu","0")=="1")
         ttk.Checkbutton(nav,text="CPU",variable=self.cpu).pack(side="left")
+        self.health = ttk.Label(nav)
+        self.health.pack(side="left",padx=8)
+        self.model.trace_add("write",self.health_check)
+        self.health_check()
         find = bar(self)
         ttk.Label(find,text="Поиск по архиву",padding=(8,0)).pack(side="left")
         self.query = ttk.Entry(find)
@@ -126,15 +139,21 @@ class Library(Reading,tk.Tk):
         ttk.Label(filters,text="Фильтр ").pack(side="left")
         self.filter = tk.StringVar(value=self.pref("filter",""))
         ttk.Entry(filters,textvariable=self.filter,width=19).pack(side="left",fill="x",expand=True)
-        self.filter.trace_add("write",lambda *_: self.refresh())
+        self.filter.trace_add("write",self.filter_change)
         button(filters,"Выбранные",self.selected)
         button(filters,"Все новые",self.new)
         self.stats = ttk.Label(left)
         self.stats.pack(fill="x",pady=5)
-        self.files = tree(left,{"Запись":215,"Состояние":125,"МБ":55})
+        paging = bar(left)
+        button(paging,"Фильтры",self.more_filters)
+        button(paging,"‹",lambda:self.turn_page(-1))
+        self.pages = ttk.Label(paging)
+        self.pages.pack(side="left",padx=5)
+        button(paging,"›",lambda:self.turn_page(1))
+        self.files = tree(left,{"Запись":135,"Состояние":100,"Длина":78,"МБ":44,"Дата":78})
         self.files.bind("<<TreeviewSelect>>",self.choose)
         self.sort = "title"
-        for label,key in zip(("Запись","Состояние","МБ"),("title","state","size")):
+        for label,key in zip(("Запись","Состояние","Длина","МБ","Дата"),("title","state","duration","size","stamp")):
             self.files.heading(label,command=lambda k=key:self.order(k))
         self.title_label = ttk.Label(self.right,text="Выберите запись",font=("Segoe UI",13,"bold"),width=32)
         self.title_label.pack(fill="x",padx=6,pady=5)
@@ -147,6 +166,9 @@ class Library(Reading,tk.Tk):
         self.lines = ttk.Frame(self.tabs)
         self.tabs.add(self.lines,text="Расшифровка")
         self.text = tk.Text(self.lines,wrap="word",width=45,height=10,font=("Segoe UI",11),padx=12,pady=8)
+        scroll = ttk.Scrollbar(self.lines,command=self.text.yview)
+        scroll.pack(side="right",fill="y")
+        self.text.configure(yscrollcommand=scroll.set)
         self.text.pack(fill="both",expand=True)
         self.summary = tk.Text(self.tabs,width=40,height=8,wrap="word",state="disabled")
         self.tabs.add(self.summary,text="Сводка")
@@ -164,9 +186,13 @@ class Library(Reading,tk.Tk):
         self.turns = tree(speakers,{"Начало":110,"Конец":110,"Голос":150})
         self.turns.bind("<Double-Button-1>",lambda e:self.go(self.fid,self.spans[int(self.turns.selection()[0])][0]) if self.turns.selection() else None)
         self.setup_reader(bar,button)
+        browse.theme(self)
+        self.bind("<F3>",lambda e:self.next_text())
+        button(self.tools,"Найти в тексте",self.next_text)
         self.refresh()
         self.protocol("WM_DELETE_WINDOW",self.close)
-        threading.Thread(target=worker.run,args=(path,self.stop,self.paused,self.events),daemon=True).start()
+        self.queue_worker = threading.Thread(target=worker.run,args=(path,self.stop,self.paused,self.events),daemon=True)
+        self.queue_worker.start()
         self.after(250,self.poll)
         self.snapshot = {}
         self.watch = tk.BooleanVar(value=self.pref("watch","0")=="1")
@@ -215,12 +241,13 @@ class Library(Reading,tk.Tk):
         if self.busy and not messagebox.askyesno("Фоновая операция","Завершить работу до окончания операции?"):
             return
         self.stop.set()
+        self.queue_worker.join(timeout=2)
         self.remember()
         if self.player:
             self.player.close()
         with self.db:
             self.db.executemany("insert or replace into prefs values(?,?)",
-                                [("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get()),("cpu",str(int(self.cpu.get()))),("hybrid",str(int(self.use_vectors.get()))),("embedding",self.embedding.get())])
+                                [("dark",str(int(self.dark.get()))),("advanced",json.dumps(self.filters)),("geometry",self.geometry()),("filter",self.filter.get()),("model",self.model.get()),("cpu",str(int(self.cpu.get()))),("hybrid",str(int(self.use_vectors.get()))),("embedding",self.embedding.get())])
         self.db.close()
         if hasattr(self,"guard"):
             self.guard.close()
@@ -244,10 +271,16 @@ class Library(Reading,tk.Tk):
                     db.close()
         threading.Thread(target=background,daemon=True).start()
 
+    def progress(self,message):
+        self.events.put(("progress",message))
+
     def poll(self):
         self.after(250,self.poll)
         while not self.events.empty():
             kind,data = self.events.get()
+            if kind=="progress":
+                self.status.set(data)
+                continue
             if kind=="started":
                 self.refresh()
                 if self.fid:
@@ -349,12 +382,13 @@ class Library(Reading,tk.Tk):
             errors = []
             for root in db.execute("select * from roots").fetchall():
                 try:
-                    cat.scan(db,*root)
+                    cat.scan(db,*root,progress=self.progress,stop=self.stop)
                 except OSError as exc:
                     errors.append(str(exc))
             if automatic:
                 self.snapshot,eligible = worker.stable_files(db,self.snapshot)
-                worker.enqueue(db,eligible,model,device)
+                valid = {row[0] for row in db.execute("select id from files where probe_error is null")}
+                worker.enqueue(db,[fid for fid in eligible if fid in valid],model,device)
             return " • ".join(errors) or "Сканирование завершено"
         self.task(work)
 
@@ -384,7 +418,7 @@ class Library(Reading,tk.Tk):
             selected = embedding.get().strip()
             def compute(db):
                 with worker.RESOURCE:
-                    return build(db,selected)
+                    return build(db,selected,self.stop,self.progress)
             if selected:
                 self.task(compute)
         ttk.Button(win,text="Дополнить смысловой индекс",command=index).pack()
@@ -453,7 +487,7 @@ class Library(Reading,tk.Tk):
                 if emb and not query.startswith('"'):
                     from semantic import build
                     try:
-                        build(db,emb,self.stop)
+                        build(db,emb,self.stop,self.progress)
                         results = lookup(db,query,morph,emb,30)
                     except (ValueError,RuntimeError,OSError,ImportError) as exc:
                         reason = str(exc)
@@ -513,18 +547,83 @@ class Library(Reading,tk.Tk):
         self.sort = key+" desc" if self.sort==key else key
         self.refresh()
 
+    def health_check(self,*args):
+        model = self.model.get()
+        ready = worker.ENGINE.is_dir() and all((worker.ENGINE.parent/"weights"/(m+".ckpt")).exists() for m in (model,"vad"))
+        weights = "Веса на диске" if ready else "Проверьте доступ к весам"
+        self.health.configure(text=weights+"   •   "+("HF_TOKEN задан" if os.getenv("HF_TOKEN") else "pyannote без доступа"))
+
+    def filter_change(self,*args):
+        self.page = 0
+        self.refresh()
+
+    def turn_page(self,step):
+        self.page = max(0,min(self.page+step,self.page_count-1))
+        self.refresh()
+
+    def more_filters(self):
+        win = tk.Toplevel(self)
+        win.title("Фильтры • даты ГГГГ-ММ-ДД")
+        fields = {}
+        for label in browse.FILTERS:
+            row = bar(win)
+            ttk.Label(row,text=label,width=13).pack(side="left",padx=6)
+            value = tk.StringVar(value=self.filters.get(label,""))
+            ttk.Entry(row,textvariable=value,width=42).pack(side="left",pady=3)
+            fields[label] = value
+        star = tk.BooleanVar(value=self.filters.get("star",False))
+        ttk.Checkbutton(win,text="Только избранное",variable=star).pack()
+        def apply(reset=False):
+            new = {} if reset else dict({k:v.get() for k,v in fields.items()},star=star.get())
+            try:
+                browse.page(self.db,new,"",self.sort,0)
+            except ValueError:
+                return messagebox.showwarning("Фильтры","Проверьте даты и длительность",parent=win)
+            self.filters = new
+            self.filter_change()
+            win.destroy()
+        button(win,"Применить",apply)
+        button(win,"Сбросить",lambda:apply(True))
+
+    def next_text(self):
+        if not self.fid:
+            return
+        from tkinter.simpledialog import askstring
+        word = askstring("Навигация","Фрагмент текста или имя",initialvalue=getattr(self,"last_word",""))
+        if not word:
+            return
+        start = (self.selected_row+1) if word==getattr(self,"last_word",None) else 0
+        self.last_word = word
+        for offset in range(len(self.items)):
+            i = (start+offset)%len(self.items)
+            a,b,s,t = self.items[i]
+            if word.casefold() in (s+" "+t).casefold():
+                self.tabs.select(self.lines)
+                self.selected_row = i
+                self.text.see(self.text.tag_ranges(f"row{i}")[0])
+                if a is not None:
+                    self.jump(a)
+                return
+        self.status.set("Совпадений нет")
+
     def refresh(self):
+        from datetime import datetime
+        data,self.page = browse.page(self.db,self.filters,self.filter.get(),self.sort,self.page)
+        selected = self.files.selection()
         self.files.delete(*self.files.get_children())
-        data = self.db.execute("""select f.*,coalesce(j.state,f.state) as status,
-            count(*) over(partition by f.digest) as copies from files f left join jobs j
-            on j.id=(select max(id) from jobs where file=f.id) and j.state!='done' order by f."""+self.sort).fetchall()
-        self.stats.configure(text=f"Всего {len(data)}    С текстом {sum(bool(r['rev']) for r in data)}    Новых {sum(r['status']=='Новая' for r in data)}")
+        matches = data[0]["matches"] if data else 0
+        self.page_count = max(1,(matches+browse.PAGE-1)//browse.PAGE)
+        self.pages.configure(text=f"{self.page+1} / {self.page_count}   •   Найдено {matches}")
+        self.stats.configure(text=browse.statistics(self.db))
         for r in data:
-            state = {"queued":"В очереди","running":"Обработка","error":"Ошибка",
-                     "interrupted":"Прервано","cancelled":"Отменено"}.get(r["status"],r["status"])
             title = ("★ " if r["star"] else "")+r["title"]+(" · дубль" if r["copies"]>1 else "")
-            if self.filter.get().casefold() in " ".join((title,state,r["tags"],r["path"])).casefold():
-                self.files.insert("","end",iid=str(r["id"]),values=(title,state,round(r["size"]/1048576,1)))
+            date = datetime.fromtimestamp(r["stamp"]/1e9).strftime("%d.%m.%y") if r["stamp"] else "—"
+            duration = browse.clock(r["duration"]) if r["duration"] else "—"
+            self.files.insert("","end",iid=str(r["id"]),values=(title,r["status"],duration,round((r["size"] or 0)/1048576,1),date))
+
+        visible = [i for i in selected if self.files.exists(i)]
+        if visible:
+            self.files.selection_set(visible)
 
     def selected(self):
         ids = list(self.files.selection())
@@ -532,7 +631,7 @@ class Library(Reading,tk.Tk):
             self.queue_files(ids)
 
     def new(self):
-        self.queue_files([r[0] for r in self.db.execute("select id from files where rev=0 and state='Новая'")])
+        self.queue_files([r[0] for r in self.db.execute("select id from files where rev=0 and state='Новая' and probe_error is null")])
 
     def queue_files(self,ids):
         model = self.model.get()
@@ -551,7 +650,7 @@ class Library(Reading,tk.Tk):
             if win.winfo_exists():
                 sel = table.selection()
                 table.delete(*table.get_children())
-                for r in self.db.execute("select j.id,title,model,j.state,priority,error from jobs j join files on file=files.id order by j.priority desc,j.id desc"):
+                for r in self.db.execute("select j.id,title,model||coalesce(' · '||(select value from prefs where key='engine:'||j.id and j.stage='asr'),''),j.state,priority,error from jobs j join files on file=files.id order by j.priority desc,j.id desc"):
                     table.insert("","end",iid=str(r[0]),values=(r[1],r[2],STATES.get(r[3],r[3]),r[4],r[5] or ""))
                 table.selection_set(sel)
                 win.after(1200,reload)
@@ -571,7 +670,7 @@ class Library(Reading,tk.Tk):
         reload()
 
     def choose(self,event):
-        if self.files.selection():
+        if self.files.selection() and int(self.files.selection()[0])!=self.fid:
             self.show(int(self.files.selection()[0]))
 
     def show(self,fid):
@@ -579,10 +678,12 @@ class Library(Reading,tk.Tk):
         if switched:
             self.remember()
         self.fid = fid
+        old_path = self.record["path"] if not switched else None
         self.record = self.db.execute("select * from files where id=?",(fid,)).fetchone()
+        switched = switched or self.record["path"]!=old_path
         self.title_label.configure(text=self.record["title"])
         if not self.busy:
-            self.status.set(self.record["path"])
+            self.status.set(self.record["probe_error"] or self.record["path"])
         self.items = cat.current(self.db,fid)
         self.selected_row = 0 if switched else min(self.selected_row,max(0,len(self.items)-1))
         self.summary.configure(state="normal")
@@ -605,6 +706,11 @@ class Library(Reading,tk.Tk):
         win.title("Свойства")
         win.grab_set()
         ttk.Label(win,text=self.record["path"],wraplength=550).pack()
+        ttk.Label(win,text=f"Версия {self.record['rev']}   •   {self.record['state']}   •   {stamp(self.record['duration'])}").pack()
+        if self.record["probe_error"]:
+            ttk.Label(win,text=self.record["probe_error"]).pack()
+        if self.record["digest"]:
+            ttk.Label(win,text="SHA-256 "+self.record["digest"],wraplength=550).pack()
         fields = {}
         for key,label in (("title","Название"),("tags","Теги"),("notes","Заметки")):
             ttk.Label(win,text=label).pack()

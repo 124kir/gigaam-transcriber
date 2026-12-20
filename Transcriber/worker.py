@@ -21,12 +21,20 @@ MODELS = ("v2_rnnt","v2_ctc","v3_rnnt","v3_ctc","v3_e2e_rnnt","v3_e2e_ctc","v4_r
 def recognize(path, model, output, device='auto'):
     if model not in MODELS:
         raise ValueError("Неизвестная модель")
-    if not model.startswith("v2"):
+    if not model.startswith("v2") or (ENGINE.is_dir() and (ENGINE.parent/"weights"/(model+".ckpt")).exists()):
         if not ENGINE.is_dir():
             raise RuntimeError("Установите обновление GigaAM")
         sys.path.insert(0,str(ENGINE))
         import gigaam
         gigaam._CACHE_DIR = str(ENGINE.parent/"weights")
+        import torch
+        target = "cuda" if device!="cpu" and torch.cuda.is_available() else "cpu"
+        engine = gigaam.load_model(model,device=target)
+        result = engine.transcribe_longform(path)
+        from main import longform_rows
+        segments = [(a,b,"",text) for a,b,text in longform_rows(result) if text.strip()]
+        Path(output).write_text(json.dumps(segments,ensure_ascii=False),encoding="utf8")
+        return target
     import main
     from exports import rows
     if device=="cpu":
@@ -34,6 +42,23 @@ def recognize(path, model, output, device='auto'):
     main.SELECTED_GIGAAM_MODEL = model
     text = main.run_gigaam_simple(path,output+".log",os.getenv("HF_TOKEN",""))
     Path(output).write_text(json.dumps(list(rows(text)),ensure_ascii=False),encoding="utf8")
+    return main.device
+
+
+def with_fallback(path,model,out,device):
+    try:
+        return recognize(path,model,out,device)
+    except RuntimeError as err:
+        if device=="cpu" or "out of memory" not in str(err).lower():
+            raise
+    import gc
+    import torch
+    if "main" in sys.modules:
+        sys.modules["main"].GIGA_MODEL = None
+    gc.collect()
+    torch.cuda.empty_cache()
+    recognize(path,model,out,"cpu")
+    return "cpu (CUDA OOM)"
 
 
 def enqueue(db, ids, model, device="auto", count=0):
@@ -140,14 +165,18 @@ def process(db,stop,events=None):
                     raise RuntimeError(out.with_suffix(".error").read_text(encoding="utf8")
                                        if out.with_suffix(".error").exists() else "Сбой процесса GigaAM")
             result = json.loads(out.read_text(encoding="utf8"))
+            engine = (Path(tmp)/"device.txt").read_text(encoding="utf8") if stage=="asr" else model
         check_file()
         with db:
             if not db.execute("update jobs set state='done' where id=? and state='running'",(jid,)).rowcount:
                 return True
+            if not db.execute("select 1 from files where id=? and digest is ? and rev=?", (fid,actual,rev)).fetchone():
+                raise ValueError("Исходник или версия изменились во время обработки")
             if stage=="diar":
                 diarization.commit(db,fid,rev,actual,model,result)
             else:
                 save(db,fid,result,model,rev)
+            db.execute("insert or replace into prefs values(?,?)",(f"engine:{jid}",engine))
             db.execute("update jobs set elapsed=? where id=?",(time.monotonic()-started,jid))
     except Exception as exc:
         with db:
@@ -171,15 +200,8 @@ if __name__=="__main__":
     try:
         path,model,device,out = sys.argv[1:]
         if model in MODELS:
-            try:
-                recognize(path,model,out,device)
-            except RuntimeError as err:
-                if device=="cpu" or "out of memory" not in str(err).lower():
-                    raise
-                import main,torch
-                main.GIGA_MODEL = None
-                torch.cuda.empty_cache()
-                recognize(path,model,out,"cpu")
+            actual = with_fallback(path,model,out,device)
+            Path("device.txt").write_text(actual,encoding="utf8")
         else:
             result = diarization.run(path,model,device,json.loads(Path("diar.json").read_text()))
             Path(out).write_text(json.dumps(result),encoding="utf8")

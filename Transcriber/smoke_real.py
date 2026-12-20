@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
         hit = cat.search(app.db,app.query.get())[0]
         app.refresh()
         app.go(hit["file"],hit["a"])
-        for _ in range(100):
+        for _ in range(250):
             app.update()
             if app.player.position>hit["a"]+.1 and app.focused==1:
                 break
@@ -56,6 +56,16 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
         app.status.set("Проверка воспроизведения • локальная запись")
         app.update()
         ImageGrab.grab(window=app.winfo_id()).save(root/"real.png")
+        import browse
+        for dark,width,height in [(False,1366,768),(True,1920,1080)]:
+            app.geometry(f"{width}x{height}+0+0")
+            app.dark.set(dark)
+            browse.theme(app)
+            app.update()
+            app.update_idletasks()
+            shot = ImageGrab.grab(window=app.winfo_id())
+            print("GUI",shot.size,"dark",dark)
+            shot.save(root/f"library-{width}.png")
         app.ai_panel()
         app.update()
         for w in app.winfo_children():

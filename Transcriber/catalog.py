@@ -87,8 +87,13 @@ def validate_items(items):
 def save(db, fid, items, source, expected):
     """Caller owns the transaction. Reject late recognition results."""
     validate_items(items)
-    if not db.execute("""update files set rev=rev+1,state='Готово',summary=''
-                       where id=? and rev=?""", (fid,expected)).rowcount:
+    state = "Готово" if all(a is not None for a,_,_,_ in items) else "Без меток"
+    if source=="Правка":
+        previous = db.execute("select state from files where id=?",(fid,)).fetchone()
+        if previous and previous[0] in ("Изменён","Недоступен","Проверить"):
+            state = previous[0]
+    if not db.execute("""update files set rev=rev+1,state=?,summary=''
+                       where id=? and rev=?""", (state,fid,expected)).rowcount:
         raise ValueError("Версия изменилась, откройте запись заново")
     rev = expected + 1
     db.execute("insert into versions(file,rev,source,data) values(?,?,?,?)",
@@ -212,7 +217,7 @@ def duration(path):
         return None,"Не удалось прочитать аудиодорожку"
 
 
-def scan(db, root, deep=True, exclude="", probe=True):
+def scan(db, root, deep=True, exclude="", probe=True, progress=None, stop=None):
     def fail(error):
         raise error
     seen = set()
@@ -228,8 +233,12 @@ def scan(db, root, deep=True, exclude="", probe=True):
         media = [directory/n for n in names if Path(n).suffix.lower() in MEDIA]
         stems = Counter(p.stem.casefold() for p in media)
         for path in media:
+            if stop and stop.is_set():
+                raise InterruptedError("Сканирование остановлено")
             key = str(path)
             seen.add(key)
+            if progress and (len(seen)==1 or len(seen)%10==0):
+                progress(f"Проверка аудиофайлов · {len(seen)}")
             st = path.stat()
             meta = st.st_size,st.st_mtime_ns
             old = db.execute("select * from files where path=?",(key,)).fetchone()
